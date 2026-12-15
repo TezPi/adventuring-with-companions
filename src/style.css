@@ -15,7 +15,7 @@
   --bronze: #cf8a4c;
   --disp: 'Saira Extra Condensed', Impact, sans-serif;
   --body: 'Barlow Semi Condensed', system-ui, sans-serif;
-  --pix: 'Silkscreen', monospace;
+  --pix: 'Barlow Semi Condensed', system-ui, sans-serif;
 }
 
 *,
@@ -48,8 +48,6 @@ body {
 #world {
   position: absolute;
   inset: 0;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
   cursor: grab;
   touch-action: manipulation;
 }
@@ -219,9 +217,10 @@ button:focus-visible,
 
 .pix-label {
   font-family: var(--pix);
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
   line-height: 1.2;
 }
 

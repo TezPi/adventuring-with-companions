@@ -3,6 +3,9 @@ import { COUNTRIES, type CountryId, type PropKind, type ZoneTheme } from './boar
 export const SQ = 0.72;
 export const BASE_YAW = 0.22;
 
+const SLICE_SCALE = 2; // 2x texel density per slice with smooth corner chamfering
+const BAKE_RES = 2.4; // Supersampled 2.5D miniature sprite resolution
+
 export function mulberry32(seed: number): () => number {
   let s = seed >>> 0;
   return () => {
@@ -168,10 +171,11 @@ export type BakedAngle = {
   body: HTMLCanvasElement;
   shadow: HTMLCanvasElement;
   glow: HTMLCanvasElement | null;
-  ax: number;
+  ax: number; // in world units (already divided by res)
   ay: number;
   sax: number;
   say: number;
+  res: number;
 };
 
 export type VoxelModel = {
@@ -188,32 +192,34 @@ export type VoxelModel = {
 
 function makeCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
-  c.width = Math.max(1, w);
-  c.height = Math.max(1, h);
+  c.width = Math.max(1, Math.ceil(w));
+  c.height = Math.max(1, Math.ceil(h));
   return c;
 }
 
 export function toModel(vox: Vox, grain = 0.04, soft = false): VoxelModel {
   const { sx, sy, sz } = vox;
-  const strip = makeCanvas(sx * sz, sy);
+  const sw = sx * SLICE_SCALE;
+  const sh = sy * SLICE_SCALE;
+  const strip = makeCanvas(sw * sz, sh);
   const sCtx = strip.getContext('2d')!;
-  const img = sCtx.createImageData(sx * sz, sy);
-  const data = img.data;
 
-  const silStrip = makeCanvas(sx * sz, sy);
+  const silStrip = makeCanvas(sw * sz, sh);
   const silCtx = silStrip.getContext('2d')!;
-  const silImg = silCtx.createImageData(sx * sz, sy);
-  const silData = silImg.data;
+  silCtx.fillStyle = '#0a0c14';
 
   let hasGlow = false;
-  const glowImg = sCtx.createImageData(sx * sz, sy);
-  const glowData = glowImg.data;
+  const glowCanvas = makeCanvas(sw * sz, sh);
+  const gCtx = glowCanvas.getContext('2d')!;
 
   const rand = mulberry32(sx * 73 + sy * 151 + sz * 313);
-  const lx = -0.55;
-  const ly = -0.83;
+  const lx = -0.58;
+  const ly = -0.78;
 
   for (let z = 0; z < sz; z++) {
+    const heightGrad = 0.93 + (z / Math.max(1, sz - 1)) * 0.12;
+    const sliceX0 = z * sw;
+
     for (let y = 0; y < sy; y++) {
       for (let x = 0; x < sx; x++) {
         const vi = x + sx * (y + sy * z);
@@ -225,165 +231,165 @@ export function toModel(vox: Vox, grain = 0.04, soft = false): VoxelModel {
         let g = (c >> 8) & 255;
         let b = c & 255;
 
+        const openL = vox.getFlag(x - 1, y, z) === 0;
+        const openR = vox.getFlag(x + 1, y, z) === 0;
+        const openU = vox.getFlag(x, y - 1, z) === 0;
+        const openD = vox.getFlag(x, y + 1, z) === 0;
+
         if (f === 1) {
           const topOpen = vox.getFlag(x, y, z + 1) === 0;
           let shade = 1.0;
-          if (topOpen) {
-            let occluded = false;
-            for (let dz = 1; dz <= 3 && !occluded; dz++) {
-              if (
-                vox.getFlag(x - 1, y, z + dz) > 0 ||
-                vox.getFlag(x, y - 1, z + dz) > 0 ||
-                vox.getFlag(x + 1, y, z + dz) > 0 ||
-                vox.getFlag(x, y + 1, z + dz) > 0
-              ) {
-                occluded = true;
-              }
+
+          // Smooth ambient occlusion from surrounding upper & adjacent neighbors
+          let occ = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              if (vox.getFlag(x + dx, y + dy, z + 1) > 0) occ += 1;
+              if (z === 0) occ += 0.35;
             }
-            shade = occluded ? 0.86 : 1.0;
+          }
+          const ao = Math.max(0.76, 1 - occ * 0.032);
+
+          if (topOpen) {
+            // Subtle warm sunlight boost on open tops + rim highlight on sun-facing edges
+            const sunEdge = (openL ? 0.04 : 0) + (openU ? 0.04 : 0) - (openR ? 0.02 : 0) - (openD ? 0.02 : 0);
+            shade = (1.03 + sunEdge) * ao * heightGrad;
           } else {
             let nx = 0;
             let ny = 0;
-            if (vox.getFlag(x - 1, y, z) === 0) nx -= 1;
-            if (vox.getFlag(x + 1, y, z) === 0) nx += 1;
-            if (vox.getFlag(x, y - 1, z) === 0) ny -= 1;
-            if (vox.getFlag(x, y + 1, z) === 0) ny += 1;
+            if (openL) nx -= 1;
+            if (openR) nx += 1;
+            if (openU) ny -= 1;
+            if (openD) ny += 1;
             const len = Math.hypot(nx, ny) || 1;
             const dot = (nx / len) * lx + (ny / len) * ly;
-            shade = 0.74 + dot * 0.15;
+            shade = (0.76 + dot * 0.18) * ao * heightGrad;
           }
-          shade += (rand() - 0.5) * 2 * grain;
-          r = Math.max(0, Math.min(255, Math.round(r * shade)));
-          g = Math.max(0, Math.min(255, Math.round(g * shade)));
+          // Subtle material micro-variation (70% smoother than raw pixel speckle)
+          shade += (rand() - 0.5) * grain * 0.65;
+          r = Math.max(0, Math.min(255, Math.round(r * shade + (topOpen ? 4 : 0))));
+          g = Math.max(0, Math.min(255, Math.round(g * shade + (topOpen ? 3 : 0))));
           b = Math.max(0, Math.min(255, Math.round(b * shade)));
         }
 
-        const px = z * sx + x;
-        const pi = (y * (sx * sz) + px) * 4;
-        data[pi] = r;
-        data[pi + 1] = g;
-        data[pi + 2] = b;
-        data[pi + 3] = 255;
+        const px = sliceX0 + x * SLICE_SCALE;
+        const py = y * SLICE_SCALE;
 
-        silData[pi] = 10;
-        silData[pi + 1] = 10;
-        silData[pi + 2] = 18;
-        silData[pi + 3] = 255;
+        // Smooth chamfered outer corners so miniatures look sculpted rather than jagged blocks
+        const radTL = openL && openU ? 0.85 : 0;
+        const radTR = openR && openU ? 0.85 : 0;
+        const radBR = openR && openD ? 0.85 : 0;
+        const radBL = openL && openD ? 0.85 : 0;
+
+        sCtx.fillStyle = `rgb(${r},${g},${b})`;
+        if (radTL || radTR || radBR || radBL) {
+          sCtx.beginPath();
+          sCtx.roundRect(px, py, SLICE_SCALE + 0.15, SLICE_SCALE + 0.15, [radTL, radTR, radBR, radBL]);
+          sCtx.fill();
+
+          silCtx.beginPath();
+          silCtx.roundRect(px, py, SLICE_SCALE + 0.15, SLICE_SCALE + 0.15, [radTL, radTR, radBR, radBL]);
+          silCtx.fill();
+        } else {
+          sCtx.fillRect(px, py, SLICE_SCALE + 0.2, SLICE_SCALE + 0.2);
+          silCtx.fillRect(px, py, SLICE_SCALE + 0.2, SLICE_SCALE + 0.2);
+        }
 
         if (f === 2) {
           hasGlow = true;
-          glowData[pi] = r;
-          glowData[pi + 1] = g;
-          glowData[pi + 2] = b;
-          glowData[pi + 3] = 255;
+          gCtx.fillStyle = `rgb(${r},${g},${b})`;
+          gCtx.fillRect(px, py, SLICE_SCALE, SLICE_SCALE);
         }
       }
     }
   }
 
-  sCtx.putImageData(img, 0, 0);
-  silCtx.putImageData(silImg, 0, 0);
-
-  let glowStrip: HTMLCanvasElement | null = null;
-  if (hasGlow) {
-    glowStrip = makeCanvas(sx * sz, sy);
-    glowStrip.getContext('2d')!.putImageData(glowImg, 0, 0);
-  }
-
-  // shortcut: bake 4 cardinal resting angles instead of 96-angle atlas, upgrade to 32 angles only if free camera orbit is added
+  const glowStrip = hasGlow ? glowCanvas : null;
   const model: VoxelModel = { sx, sy, sz, strip, glowStrip, silStrip, soft, hasGlow, cardinal: [] };
   model.cardinal = [0, 1, 2, 3].map((q) => bakeAngle(model, BASE_YAW + q * (Math.PI / 2)));
   return model;
 }
 
-function hardenAndOutline(canvas: HTMLCanvasElement, soft: boolean): void {
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.getImageData(0, 0, w, h);
-  const d = img.data;
-  const solid = new Uint8Array(w * h);
-
-  for (let i = 0; i < w * h; i++) {
-    if (d[i * 4 + 3] >= 110) {
-      d[i * 4 + 3] = 255;
-      solid[i] = 1;
-    } else {
-      d[i * 4 + 3] = 0;
-    }
-  }
-
-  const outAlpha = soft ? 125 : 220;
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      if (solid[i]) continue;
-      if (solid[i - 1] || solid[i + 1] || solid[i - w] || solid[i + w]) {
-        const pi = i * 4;
-        d[pi] = 22;
-        d[pi + 1] = 20;
-        d[pi + 2] = 34;
-        d[pi + 3] = outAlpha;
-      }
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
 export function bakeAngle(m: VoxelModel, angle: number): BakedAngle {
+  const res = BAKE_RES;
   const diag = Math.ceil(Math.hypot(m.sx, m.sy)) + 6;
-  const bw = diag;
-  const bh = Math.ceil(diag * SQ) + m.sz + 6;
-  const ax = Math.floor(bw / 2);
-  const ay = bh - 4;
+  const bwWorld = diag;
+  const bhWorld = Math.ceil(diag * SQ) + m.sz + 6;
+  const axWorld = bwWorld * 0.5;
+  const ayWorld = bhWorld - 4;
 
-  const body = makeCanvas(bw, bh);
-  const bCtx = body.getContext('2d')!;
-  bCtx.imageSmoothingEnabled = false;
+  const rawBody = makeCanvas(bwWorld * res, bhWorld * res);
+  const rCtx = rawBody.getContext('2d')!;
+  rCtx.imageSmoothingEnabled = true;
+  rCtx.imageSmoothingQuality = 'high';
 
-  for (let z = 0; z < m.sz; z++) {
-    bCtx.save();
-    bCtx.translate(ax, ay - z);
-    bCtx.scale(1, SQ);
-    bCtx.rotate(angle);
-    bCtx.drawImage(m.strip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
-    bCtx.restore();
+  const sw = m.sx * SLICE_SCALE;
+  const sh = m.sy * SLICE_SCALE;
+
+  // Sub-step each voxel layer (0.5 increments) so vertical walls are silky-smooth 2.5D surfaces
+  for (let z = 0; z < m.sz; z += 0.5) {
+    const zi = Math.floor(z);
+    rCtx.save();
+    rCtx.translate(axWorld * res, (ayWorld - z) * res);
+    rCtx.scale(res, SQ * res);
+    rCtx.rotate(angle);
+    rCtx.drawImage(m.strip, zi * sw, 0, sw, sh, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
+    rCtx.restore();
   }
-  hardenAndOutline(body, m.soft);
 
-  const sw = diag + Math.ceil(m.sz * 0.7) + 6;
-  const sh = Math.ceil(diag * SQ) + Math.ceil(m.sz * 0.45) + 6;
-  const sax = Math.floor(diag / 2) + 2;
-  const say = Math.floor((diag * SQ) / 2) + 3;
-  const shadow = makeCanvas(sw, sh);
+  // Composite with a soft miniature ambient-occlusion contour instead of jagged 1px pixel outline
+  const body = makeCanvas(rawBody.width, rawBody.height);
+  const bCtx = body.getContext('2d')!;
+  bCtx.save();
+  bCtx.shadowColor = m.soft ? 'rgba(18, 22, 30, 0.34)' : 'rgba(16, 18, 28, 0.58)';
+  bCtx.shadowBlur = m.soft ? 1.4 : 1.8;
+  bCtx.shadowOffsetY = 0.6;
+  bCtx.drawImage(rawBody, 0, 0);
+  bCtx.restore();
+  bCtx.drawImage(rawBody, 0, 0);
+
+  // Soft Gaussian-feathered tabletop cast shadow
+  const swWorld = diag + Math.ceil(m.sz * 0.8) + 10;
+  const shWorld = Math.ceil(diag * SQ) + Math.ceil(m.sz * 0.5) + 10;
+  const saxWorld = diag * 0.5 + 4;
+  const sayWorld = (diag * SQ) * 0.5 + 4;
+
+  const shadow = makeCanvas(swWorld * res, shWorld * res);
   const shCtx = shadow.getContext('2d')!;
-  shCtx.imageSmoothingEnabled = false;
-
+  shCtx.imageSmoothingEnabled = true;
+  try {
+    shCtx.filter = `blur(${(1.6 * res).toFixed(1)}px)`;
+  } catch {
+    // Fallback if canvas filter unsupported
+  }
   for (let z = 0; z < m.sz; z++) {
     shCtx.save();
-    shCtx.translate(sax + z * 0.55, say + z * 0.3);
-    shCtx.scale(1, SQ);
+    shCtx.translate((saxWorld + z * 0.56) * res, (sayWorld + z * 0.31) * res);
+    shCtx.scale(res, SQ * res);
     shCtx.rotate(angle);
-    shCtx.drawImage(m.silStrip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
+    shCtx.drawImage(m.silStrip, z * sw, 0, sw, sh, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
     shCtx.restore();
   }
 
   let glow: HTMLCanvasElement | null = null;
   if (m.glowStrip) {
-    glow = makeCanvas(bw, bh);
+    glow = makeCanvas(rawBody.width, rawBody.height);
     const gCtx = glow.getContext('2d')!;
-    gCtx.imageSmoothingEnabled = false;
+    gCtx.imageSmoothingEnabled = true;
+    gCtx.shadowColor = 'rgba(255, 196, 92, 0.85)';
+    gCtx.shadowBlur = 3.5 * res;
     for (let z = 0; z < m.sz; z++) {
       gCtx.save();
-      gCtx.translate(ax, ay - z);
-      gCtx.scale(1, SQ);
+      gCtx.translate(axWorld * res, (ayWorld - z) * res);
+      gCtx.scale(res, SQ * res);
       gCtx.rotate(angle);
-      gCtx.drawImage(m.glowStrip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
+      gCtx.drawImage(m.glowStrip, z * sw, 0, sw, sh, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
       gCtx.restore();
     }
   }
 
-  return { body, shadow, glow, ax, ay, sax, say };
+  return { body, shadow, glow, ax: axWorld, ay: ayWorld, sax: saxWorld, say: sayWorld, res };
 }
 
 export type LiveStackOpts = {
@@ -409,53 +415,77 @@ export function drawStackLive(
 ): void {
   const sc = opts.scale ?? 1;
   const sq = opts.sq ?? SQ;
-  const step = Math.max(1, opts.sliceStep ?? 1);
+  const step = opts.sliceStep ?? 0.5;
   const zLift = (opts.zLift ?? 0) * sc;
   const spread = (opts.spread ?? 1) * sc;
   const pitch = (opts.pitch ?? 0) * sc;
   const roll = (opts.roll ?? 0) * sc;
   const slices = Math.max(1, Math.min(m.sz, opts.maxSlices ?? m.sz));
   const shadowAlpha = opts.shadowAlpha ?? 0.26;
+  const sw = m.sx * SLICE_SCALE;
+  const sh = m.sy * SLICE_SCALE;
+
+  const prevSmooth = ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   if (opts.glowPass) {
-    if (!m.glowStrip) return;
-    for (let z = 0; z < slices; z += step) {
+    if (!m.glowStrip) {
+      ctx.imageSmoothingEnabled = prevSmooth;
+      return;
+    }
+    ctx.save();
+    ctx.shadowColor = 'rgba(255, 196, 92, 0.8)';
+    ctx.shadowBlur = 4 * sc;
+    for (let z = 0; z < slices; z += Math.max(1, step)) {
+      const zi = Math.floor(z);
       ctx.save();
       ctx.translate(sx + z * roll, sy - zLift - z * spread + z * pitch);
       ctx.scale(sc, sq * sc);
       ctx.rotate(angle);
-      ctx.drawImage(m.glowStrip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
+      ctx.drawImage(m.glowStrip, zi * sw, 0, sw, sh, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
       ctx.restore();
     }
+    ctx.restore();
+    ctx.imageSmoothingEnabled = prevSmooth;
     return;
   }
 
+  // Smooth soft radial ground shadow under dynamic live-stacked models
   if (shadowAlpha > 0) {
+    const shX = sx + zLift * 0.52 + slices * sc * 0.22;
+    const shY = sy + zLift * 0.28 + slices * sc * 0.12;
+    const rx = Math.max(3, Math.hypot(m.sx, m.sy) * sc * 0.44);
+    const ry = Math.max(2, rx * sq);
     ctx.save();
-    ctx.globalAlpha *= shadowAlpha;
-    for (let z = 0; z < slices; z += 2) {
-      ctx.save();
-      ctx.translate(sx + (z * sc + zLift) * 0.55, sy + (z * sc + zLift) * 0.3);
-      ctx.scale(sc, sq * sc);
-      ctx.rotate(angle);
-      ctx.drawImage(m.silStrip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
-      ctx.restore();
-    }
+    const grad = ctx.createRadialGradient(shX, shY, rx * 0.15, shX, shY, rx);
+    grad.addColorStop(0, `rgba(10, 12, 20, ${(shadowAlpha * 1.15).toFixed(2)})`);
+    grad.addColorStop(0.65, `rgba(10, 12, 20, ${(shadowAlpha * 0.55).toFixed(2)})`);
+    grad.addColorStop(1, 'rgba(10, 12, 20, 0)');
+    ctx.fillStyle = grad;
+    ctx.translate(shX, shY);
+    ctx.scale(1, ry / rx);
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 
   for (let z = 0; z < slices; z += step) {
+    const zi = Math.floor(z);
     ctx.save();
     ctx.translate(sx + z * roll, sy - zLift - z * spread + z * pitch);
     ctx.scale(sc, sq * sc);
     ctx.rotate(angle);
-    ctx.drawImage(m.strip, z * m.sx, 0, m.sx, m.sy, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
+    ctx.drawImage(m.strip, zi * sw, 0, sw, sh, -m.sx / 2, -m.sy / 2, m.sx, m.sy);
     ctx.restore();
   }
+
+  ctx.imageSmoothingEnabled = prevSmooth;
 }
 
 export type Catalog = {
-  tokens: VoxelModel[]; // 6 distinct vehicles
+  tokens: VoxelModel[];
   station: VoxelModel;
   utility: VoxelModel;
   lamp: VoxelModel;
@@ -471,7 +501,6 @@ function buildToken(kind: number): VoxelModel {
   const lamp = packHex('#fff1a8');
 
   if (kind === 0) {
-    // Slot 0: Hot-orange Rally Scooter
     const body = packHex('#ff5a1f');
     const cream = packHex('#f3f0e6');
     v.box(4, 1, 0, 2, 3, 3, wheel);
@@ -483,7 +512,6 @@ function buildToken(kind: number): VoxelModel {
     v.set(4, 10, 6, lamp, 2);
     v.set(5, 10, 6, lamp, 2);
   } else if (kind === 1) {
-    // Slot 1: Golden Xích Lô
     const gold = packHex('#ffd23f');
     const hood = packHex('#b8332a');
     v.box(1, 5, 0, 2, 4, 3, wheel);
@@ -495,7 +523,6 @@ function buildToken(kind: number): VoxelModel {
     v.set(4, 10, 4, lamp, 2);
     v.set(5, 10, 4, lamp, 2);
   } else if (kind === 2) {
-    // Slot 2: Emerald Bike
     const green = packHex('#46d98a');
     const seat = packHex('#2b2f3c');
     v.box(4, 1, 0, 2, 3, 3, wheel);
@@ -506,7 +533,6 @@ function buildToken(kind: number): VoxelModel {
     v.set(4, 10, 6, lamp, 2);
     v.set(5, 10, 6, lamp, 2);
   } else if (kind === 3) {
-    // Slot 3: Cyan Startup Van
     const blue = packHex('#63b3ff');
     const boxCol = packHex('#f3f0e6');
     v.box(1, 2, 0, 2, 3, 2, wheel);
@@ -518,7 +544,6 @@ function buildToken(kind: number): VoxelModel {
     v.box(3, 10, 4, 4, 1, 2, lamp, 2);
     v.box(3, 4, 8, 4, 2, 1, packHex('#ff5a1f'), 2);
   } else if (kind === 4) {
-    // Slot 4: Violet Luxury Sedan
     const violet = packHex('#c084fc');
     const glass = packHex('#252938');
     v.box(1, 2, 0, 2, 3, 2, wheel);
@@ -531,7 +556,6 @@ function buildToken(kind: number): VoxelModel {
     v.set(2, 11, 3, lamp, 2);
     v.set(7, 11, 3, lamp, 2);
   } else {
-    // Slot 5: Rose Rally Coupe with Wing
     const rose = packHex('#fb7185');
     const stripe = packHex('#f3f0e6');
     v.box(1, 2, 0, 2, 3, 2, wheel);
@@ -541,33 +565,33 @@ function buildToken(kind: number): VoxelModel {
     v.box(2, 1, 2, 6, 10, 3, rose);
     v.box(4, 1, 5, 2, 10, 1, stripe);
     v.box(3, 4, 5, 4, 4, 2, rose);
-    v.box(1, 1, 6, 8, 2, 1, rose); // rear rally wing
+    v.box(1, 1, 6, 8, 2, 1, rose);
     v.set(2, 11, 3, lamp, 2);
     v.set(7, 11, 3, lamp, 2);
   }
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
 function buildHouse(zt: ZoneTheme, countryId: CountryId, level: number): VoxelModel {
   const rand = mulberry32(countryId.charCodeAt(0) * 131 + zt.id * 97 + level * 31 + 7);
   const wall = speck(
     [
-      [zt.wall[0], 3],
-      [zt.wall[1], 5],
+      [zt.wall[0], 2],
+      [zt.wall[1], 6],
       [zt.wall[2], 2],
     ],
     rand,
   );
   const roof = speck(
     [
-      [zt.roof[0], 3],
-      [zt.roof[1], 5],
+      [zt.roof[0], 2],
+      [zt.roof[1], 6],
       [zt.roof[2], 2],
     ],
     rand,
   );
   const trim = packHex(zt.band[1]);
-  const winGlow = packHex('#ffe28a');
+  const winGlow = packHex('#ffe494');
   const winDark = packHex('#2b3347');
   const eastAsianEaves = (countryId === 'kr' || countryId === 'jp' || countryId === 'cn') && zt.id < 3;
 
@@ -578,7 +602,6 @@ function buildHouse(zt: ZoneTheme, countryId: CountryId, level: number): VoxelMo
     v.box(1, 1, 10, 12, 12, 1, trim);
     v.box(1, 1, 18, 12, 12, 2, roof);
     if (eastAsianEaves) {
-      // Upturned eaves corners
       for (const cx of [0, 13]) {
         for (const cy of [0, 13]) v.set(cx, cy, 20, packHex(zt.roof[2]));
       }
@@ -596,7 +619,7 @@ function buildHouse(zt: ZoneTheme, countryId: CountryId, level: number): VoxelMo
         v.set(11, wx, f, lit ? winGlow : winDark, lit ? 2 : 1);
       }
     }
-    return toModel(v, 0.05);
+    return toModel(v, 0.03);
   }
 
   const bodyH = 4 + level * 3;
@@ -631,20 +654,20 @@ function buildHouse(zt: ZoneTheme, countryId: CountryId, level: number): VoxelMo
       v.set(pad + bw - 1, wx, f, litB ? winGlow : winDark, litB ? 2 : 1);
     }
   }
-  return toModel(v, 0.05);
+  return toModel(v, 0.03);
 }
 
 function buildStation(): VoxelModel {
   const rand = mulberry32(808);
   const v = new Vox(12, 10, 11);
-  const roof = speck([['#9e3424', 4], ['#bf4330', 5], ['#d95843', 2]], rand);
+  const roof = speck([['#9e3424', 3], ['#bf4330', 6], ['#d95843', 2]], rand);
   v.box(1, 1, 0, 10, 8, 2, packHex('#737887'));
   v.box(2, 2, 2, 8, 6, 5, packHex('#ebe3d0'));
   v.box(0, 1, 7, 12, 8, 2, roof);
   v.box(4, 3, 9, 4, 4, 2, packHex('#ffd23f'), 2);
   v.set(4, 2, 4, packHex('#ffe28a'), 2);
   v.set(7, 2, 4, packHex('#ffe28a'), 2);
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
 function buildUtility(): VoxelModel {
@@ -652,7 +675,7 @@ function buildUtility(): VoxelModel {
   v.box(1, 1, 0, 8, 8, 3, packHex('#586275'));
   v.cyl(4.5, 4.5, 3, 8, 2.8, packHex('#9fb3c8'));
   v.box(3, 3, 11, 4, 4, 2, packHex('#9ee37d'), 2);
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
 function buildTreeCanopy(seed: number, colors: [string, string, string], trunkHex: string): VoxelModel {
@@ -663,7 +686,7 @@ function buildTreeCanopy(seed: number, colors: [string, string, string], trunkHe
   v.ell(5.5, 5.5, 10, 4.8, 4.8, 4.2, leaf);
   v.ell(3.5, 6.5, 9, 3.0, 3.0, 2.8, leaf);
   v.ell(7.5, 4.5, 11, 2.8, 2.8, 2.6, leaf);
-  return toModel(v, 0.06, true);
+  return toModel(v, 0.04, true);
 }
 
 function buildPine(): VoxelModel {
@@ -672,7 +695,7 @@ function buildPine(): VoxelModel {
   const v = new Vox(10, 10, 18);
   v.cyl(4.5, 4.5, 0, 4, 1.3, packHex('#5e402a'));
   v.cyl(4.5, 4.5, 4, 13, (t) => 4.2 * (1 - t * 0.85), leaf);
-  return toModel(v, 0.07, true);
+  return toModel(v, 0.04, true);
 }
 
 function buildPalm(): VoxelModel {
@@ -682,7 +705,7 @@ function buildPalm(): VoxelModel {
   v.cyl(5, 5, 0, 10, 1.1, packHex('#85613e'));
   v.ell(5, 5, 11, 4.6, 4.6, 2.2, leaf);
   v.cut(3, 3, 9, 5, 5, 1);
-  return toModel(v, 0.07, true);
+  return toModel(v, 0.04, true);
 }
 
 function buildBamboo(): VoxelModel {
@@ -693,7 +716,7 @@ function buildBamboo(): VoxelModel {
     v.box(bx, by, 0, 1, 1, bh, stalk);
     v.ell(bx + 0.5, by + 0.5, bh, 2.4, 2.4, 1.6, stalk);
   }
-  return toModel(v, 0.05, true);
+  return toModel(v, 0.04, true);
 }
 
 function buildCactus(): VoxelModel {
@@ -705,7 +728,7 @@ function buildCactus(): VoxelModel {
   v.box(1, 4, 7, 2, 2, 5, green);
   v.box(7, 4, 4, 3, 2, 2, green);
   v.box(8, 4, 6, 2, 2, 4, green);
-  return toModel(v, 0.04, true);
+  return toModel(v, 0.03, true);
 }
 
 function buildHut(): VoxelModel {
@@ -721,7 +744,7 @@ function buildHut(): VoxelModel {
   }
   v.set(6, 2, 5, packHex('#ffe28a'), 2);
   v.set(7, 2, 5, packHex('#ffe28a'), 2);
-  return toModel(v, 0.05);
+  return toModel(v, 0.03);
 }
 
 function buildPagodaBridge(): VoxelModel {
@@ -739,7 +762,7 @@ function buildPagodaBridge(): VoxelModel {
     v.set(lx, 2, 9, packHex('#ff4b24'), 2);
     v.set(lx, 9, 9, packHex('#ff4b24'), 2);
   }
-  return toModel(v, 0.05);
+  return toModel(v, 0.03);
 }
 
 function buildModernTower(): VoxelModel {
@@ -756,7 +779,7 @@ function buildModernTower(): VoxelModel {
     v.set(2, 6, z, packHex('#a6e1ff'), 2);
     v.set(11, 7, z, packHex('#ffe28a'), 2);
   }
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
 function buildBoat(): VoxelModel {
@@ -766,10 +789,9 @@ function buildBoat(): VoxelModel {
   v.cut(3, 2, 2, 6, 3, 1);
   v.box(4, 2, 2, 4, 3, 2, packHex('#ccb07a'));
   v.set(10, 3, 3, packHex('#ffd23f'), 2);
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
-// Japan: Vermilion Shinto Torii Gate
 function buildTorii(): VoxelModel {
   const v = new Vox(16, 8, 17);
   const red = packHex('#d92b1e');
@@ -785,28 +807,25 @@ function buildTorii(): VoxelModel {
   v.set(15, 3, 16, dark);
   v.set(7, 3, 11, packHex('#ffd23f'), 2);
   v.set(8, 3, 11, packHex('#ffd23f'), 2);
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
-// Japan: Snow-capped Mount Fuji
 function buildFuji(): VoxelModel {
   const rand = mulberry32(3776);
-  const slope = speck([['#2d4663', 3], ['#3d5c80', 5], ['#52769e', 2]], rand);
-  const snow = speck([['#dce6f2', 3], ['#eef4fc', 5], ['#ffffff', 3]], rand);
+  const slope = speck([['#2d4663', 2], ['#3d5c80', 6], ['#52769e', 2]], rand);
+  const snow = speck([['#e2ecf7', 2], ['#f2f7fd', 6], ['#ffffff', 3]], rand);
   const v = new Vox(22, 22, 18);
   v.cyl(10.5, 10.5, 0, 11, (t) => 10.2 - t * 4.8, slope);
   v.cyl(10.5, 10.5, 11, 6, (t) => 5.2 - t * 2.5, snow);
   v.cut(9, 9, 16, 3, 3, 1);
-  return toModel(v, 0.05);
+  return toModel(v, 0.03, true);
 }
 
-// Japan: Red & White Tokyo Tower
 function buildTokyoTower(): VoxelModel {
   const v = new Vox(14, 14, 29);
   const red = packHex('#e02b24');
   const white = packHex('#f3f0e6');
   const glow = packHex('#ffe28a');
-  // 4 legs
   for (let z = 0; z < 8; z++) {
     const inset = Math.floor(z / 3);
     const col = z < 5 ? red : white;
@@ -826,13 +845,12 @@ function buildTokyoTower(): VoxelModel {
   v.box(5, 5, 18, 4, 4, 2, glow, 2);
   v.box(6, 6, 23, 2, 2, 5, red);
   v.box(6, 6, 28, 2, 2, 1, packHex('#ff4b24'), 2);
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
-// Korea: Curved-roof Hanok Pavilion
 function buildHanok(): VoxelModel {
   const rand = mulberry32(820);
-  const slate = speck([['#232b38', 4], ['#313d4f', 5], ['#46566e', 2]], rand);
+  const slate = speck([['#232b38', 3], ['#313d4f', 6], ['#46566e', 2]], rand);
   const v = new Vox(16, 14, 15);
   v.box(1, 1, 0, 14, 12, 2, packHex('#8c857b'));
   v.box(3, 3, 2, 10, 8, 6, packHex('#d9c4a3'));
@@ -842,14 +860,12 @@ function buildHanok(): VoxelModel {
     v.box(r, r, 8 + r, 16 - r * 2, 14 - r * 2, 1, slate);
   }
   v.box(4, 6, 12, 8, 2, 2, slate);
-  // Upturned eaves
   for (const [ex, ey] of [[0, 0], [15, 0], [0, 13], [15, 13]] as const) {
     v.set(ex, ey, 9, packHex('#546885'));
   }
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
-// Korea: Namsan Seoul Tower
 function buildNamsanTower(): VoxelModel {
   const v = new Vox(12, 12, 29);
   v.box(2, 2, 0, 8, 8, 4, packHex('#4c5466'));
@@ -858,55 +874,49 @@ function buildNamsanTower(): VoxelModel {
   v.cyl(5.5, 5.5, 18, 2, 3.7, packHex('#ff4da6'), 2);
   v.cyl(5.5, 5.5, 21, 3, 2.2, packHex('#63b3ff'), 2);
   v.box(5, 5, 24, 2, 2, 5, packHex('#dfe6f0'));
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
-// Korea: Jeju Volcanic Dol Hareubang Statue
 function buildDolHareubang(): VoxelModel {
   const rand = mulberry32(990);
-  const basalt = speck([['#33353d', 4], ['#474a54', 5], ['#5d616e', 2]], rand);
+  const basalt = speck([['#33353d', 3], ['#474a54', 6], ['#5d616e', 2]], rand);
   const v = new Vox(10, 10, 15);
   v.cyl(4.5, 4.5, 0, 10, 3.2, basalt);
   v.cyl(4.5, 4.5, 10, 3, 3.6, basalt);
   v.cyl(4.5, 4.5, 12, 3, 2.4, basalt);
   v.set(3, 1, 9, packHex('#8a8e9c'));
   v.set(6, 1, 9, packHex('#8a8e9c'));
-  return toModel(v, 0.07);
+  return toModel(v, 0.04);
 }
 
-// USA: Statue of Liberty with Glowing Torch
 function buildLiberty(): VoxelModel {
   const rand = mulberry32(1776);
-  const stone = speck([['#7d786d', 3], ['#999386', 5], ['#b5ae9e', 2]], rand);
-  const copper = speck([['#3d8c7e', 3], ['#53ad9d', 5], ['#72ccb9', 2]], rand);
+  const stone = speck([['#7d786d', 3], ['#999386', 6], ['#b5ae9e', 2]], rand);
+  const copper = speck([['#3d8c7e', 3], ['#53ad9d', 6], ['#72ccb9', 2]], rand);
   const v = new Vox(14, 14, 28);
   v.box(2, 2, 0, 10, 10, 4, stone);
   v.box(3, 3, 4, 8, 8, 5, stone);
   v.cyl(6.5, 6.5, 9, 11, (t) => 3.2 - t * 0.9, copper);
   v.ell(6.5, 6.5, 21, 2.1, 2.1, 2.1, copper);
-  // Crown rays
   v.box(4, 5, 23, 6, 3, 1, copper);
-  // Raised torch arm & glowing flame
   v.box(9, 6, 18, 2, 2, 7, copper);
   v.box(9, 6, 25, 2, 2, 3, packHex('#ffd23f'), 2);
   v.set(9, 6, 27, packHex('#ff5a1f'), 2);
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
-// USA: Layered Red Canyon Mesa
 function buildCanyonMesa(): VoxelModel {
   const rand = mulberry32(660);
-  const redA = speck([['#78311e', 4], ['#943e27', 5], ['#b04e33', 2]], rand);
-  const redB = speck([['#b85c38', 4], ['#d17147', 5], ['#e68a5c', 2]], rand);
+  const redA = speck([['#78311e', 3], ['#943e27', 6], ['#b04e33', 2]], rand);
+  const redB = speck([['#b85c38', 3], ['#d17147', 6], ['#e68a5c', 2]], rand);
   const v = new Vox(18, 14, 16);
   v.cyl(8.5, 6.5, 0, 6, 7.2, redA);
   v.cyl(8.5, 6.5, 6, 4, 5.8, redB);
   v.cyl(7.5, 6.5, 10, 5, 4.3, redA);
   v.cyl(12.5, 7.5, 6, 7, 2.8, redB);
-  return toModel(v, 0.06);
+  return toModel(v, 0.04, true);
 }
 
-// USA: Golden Gate Suspension Span
 function buildGoldenBridge(): VoxelModel {
   const v = new Vox(20, 10, 19);
   const intlOrange = packHex('#d94126');
@@ -914,7 +924,6 @@ function buildGoldenBridge(): VoxelModel {
   v.box(0, 3, 4, 20, 4, 2, road);
   v.box(4, 2, 0, 2, 6, 18, intlOrange);
   v.box(14, 2, 0, 2, 6, 18, intlOrange);
-  // Cables
   for (let x = 0; x < 20; x++) {
     const dist = Math.min(Math.abs(x - 4.5), Math.abs(x - 14.5));
     const cz = Math.min(17, Math.round(7 + dist * 1.4));
@@ -922,13 +931,12 @@ function buildGoldenBridge(): VoxelModel {
     v.set(x, 7, cz, intlOrange);
     if (x % 4 === 0) v.set(x, 4, 6, packHex('#ffe28a'), 2);
   }
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
-// China: 5-Tier Classical Pagoda
 function buildPagoda5(): VoxelModel {
   const rand = mulberry32(888);
-  const roof = speck([['#8c261d', 3], ['#b03227', 5], ['#d14336', 2]], rand);
+  const roof = speck([['#8c261d', 3], ['#b03227', 6], ['#d14336', 2]], rand);
   const gold = packHex('#ffd23f');
   const v = new Vox(16, 16, 26);
   v.box(2, 2, 0, 12, 12, 3, packHex('#8f887d'));
@@ -942,31 +950,27 @@ function buildPagoda5(): VoxelModel {
     v.set(o + w, o + w, z0 + 2, packHex('#ff4b24'), 2);
   }
   v.box(7, 7, 23, 2, 2, 3, gold, 2);
-  return toModel(v, 0.04);
+  return toModel(v, 0.03);
 }
 
-// China: Great Wall Watchtower & Battlement
 function buildGreatWall(): VoxelModel {
   const rand = mulberry32(1368);
-  const brick = speck([['#6e685f', 4], ['#878076', 5], ['#a39b8f', 2]], rand);
+  const brick = speck([['#6e685f', 3], ['#878076', 6], ['#a39b8f', 2]], rand);
   const v = new Vox(18, 12, 16);
-  // Wall segment
   v.box(0, 3, 0, 18, 6, 7, brick);
   for (let x = 0; x < 18; x += 2) {
     v.set(x, 3, 7, brick);
     v.set(x, 8, 7, brick);
   }
-  // Watchtower in center
   v.box(5, 2, 0, 8, 8, 12, brick);
   for (let x = 5; x < 13; x += 2) {
     v.set(x, 2, 12, brick);
     v.set(x, 9, 12, brick);
   }
-  v.box(8, 5, 12, 2, 2, 3, packHex('#ff6b1f'), 2); // Signal beacon fire
-  return toModel(v, 0.06);
+  v.box(8, 5, 12, 2, 2, 3, packHex('#ff6b1f'), 2);
+  return toModel(v, 0.04);
 }
 
-// China: Shanghai Oriental Pearl Tower
 function buildPearlTower(): VoxelModel {
   const v = new Vox(14, 14, 30);
   const col = packHex('#cfd8e6');
@@ -980,7 +984,7 @@ function buildPearlTower(): VoxelModel {
   v.ell(6.5, 6.5, 19, 2.9, 2.9, 2.6, pearl);
   v.box(5, 5, 19, 4, 4, 1, packHex('#ff80ab'), 2);
   v.box(6, 6, 25, 2, 2, 5, packHex('#ffde00'), 2);
-  return toModel(v, 0.03);
+  return toModel(v, 0.02);
 }
 
 function buildLamp(): VoxelModel {

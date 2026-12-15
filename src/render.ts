@@ -22,8 +22,8 @@ export type TimeMode = 'auto' | 'day' | 'sunset' | 'dusk' | 'night';
 export type ViewMode = 'diorama' | 'fpv';
 
 const U = 18;
-const SKIRT_PAD = 46; // Generous outer diorama landscape around all 4 sides of the board
-const MAX_GAME_PIXELS = 680_000;
+const SKIRT_PAD = 46;
+const GROUND_RES = 3; // 3x high-definition smooth terrain & beveled tile texture
 
 export type TileRect = {
   index: number;
@@ -51,7 +51,6 @@ export function buildTileRects(totalTiles: number): {
   const rects: TileRect[] = [];
   let idx = 0;
 
-  // Edge 0 (Bottom: right -> left)
   for (let k = 0; k < e0; k++) {
     const isCorner = k === 0;
     const cy = halfH - U;
@@ -60,7 +59,6 @@ export function buildTileRects(totalTiles: number): {
     const h = 2 * U;
     rects.push({ index: idx++, cx, cy, w, h, edge: 0, isCorner, bx: cx, by: cy - 5.5 });
   }
-  // Edge 1 (Left: bottom -> top)
   for (let k = 0; k < e1; k++) {
     const isCorner = k === 0;
     const cx = -halfW + U;
@@ -69,7 +67,6 @@ export function buildTileRects(totalTiles: number): {
     const h = isCorner ? 2 * U : U;
     rects.push({ index: idx++, cx, cy, w, h, edge: 1, isCorner, bx: cx + 5.5, by: cy });
   }
-  // Edge 2 (Top: left -> right)
   for (let k = 0; k < e2; k++) {
     const isCorner = k === 0;
     const cy = -halfH + U;
@@ -78,7 +75,6 @@ export function buildTileRects(totalTiles: number): {
     const h = 2 * U;
     rects.push({ index: idx++, cx, cy, w, h, edge: 2, isCorner, bx: cx, by: cy + 5.5 });
   }
-  // Edge 3 (Right: top -> bottom)
   for (let k = 0; k < e3; k++) {
     const isCorner = k === 0;
     const cx = halfW - U;
@@ -91,12 +87,43 @@ export function buildTileRects(totalTiles: number): {
   return { rects, halfW, halfH };
 }
 
-const BAYER4 = [
-  [0, 8, 2, 10],
-  [12, 4, 14, 6],
-  [3, 11, 1, 9],
-  [15, 7, 13, 5],
-];
+// Smooth bilinear value noise (eliminates blocky pixel dithering)
+function smoothNoise(x: number, y: number, seed: number): number {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const xf = x - xi;
+  const yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf);
+  const v = yf * yf * (3 - 2 * yf);
+  const n00 = hash2(xi, yi, seed);
+  const n10 = hash2(xi + 1, yi, seed);
+  const n01 = hash2(xi, yi + 1, seed);
+  const n11 = hash2(xi + 1, yi + 1, seed);
+  const nx0 = n00 + (n10 - n00) * u;
+  const nx1 = n01 + (n11 - n01) * u;
+  return nx0 + (nx1 - nx0) * v;
+}
+
+function fbm2(x: number, y: number, seed: number): number {
+  return (
+    smoothNoise(x * 0.045, y * 0.045, seed) * 0.55 +
+    smoothNoise(x * 0.11, y * 0.11, seed + 37) * 0.3 +
+    smoothNoise(x * 0.26, y * 0.26, seed + 91) * 0.15
+  );
+}
+
+function sampleRamp(ramp: number[][], t: number): [number, number, number] {
+  const clamped = Math.max(0, Math.min(0.999, t)) * (ramp.length - 1);
+  const idx = Math.floor(clamped);
+  const f = clamped - idx;
+  const a = ramp[idx];
+  const b = ramp[Math.min(ramp.length - 1, idx + 1)];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * f),
+    Math.round(a[1] + (b[1] - a[1]) * f),
+    Math.round(a[2] + (b[2] - a[2]) * f),
+  ];
+}
 
 const PAT_STROKES = ['#ff5a1f', '#ffd23f', '#46d98a', '#63b3ff', '#c084fc', '#fb7185'];
 
@@ -117,7 +144,7 @@ export type RisingOverride = {
 
 export type DiceThrowState = {
   d: [number, number];
-  t: number; // 0..1 (1 = landed & resting in courtyard)
+  t: number;
   fromEdge: number;
   isDoubles: boolean;
   bounced1: boolean;
@@ -145,7 +172,6 @@ type SceneryProp = {
 const MAX_PARTICLES = 480;
 const P_STRIDE = 12;
 
-// Exact Euler target angles [rx, ry] that orient cube face `val` (1..6) straight up (+Z)
 const FACE_UP_EULER: Record<number, [number, number]> = {
   1: [0, 0],
   6: [Math.PI, 0],
@@ -155,7 +181,6 @@ const FACE_UP_EULER: Record<number, [number, number]> = {
   4: [0, Math.PI / 2],
 };
 
-// 6 Cube faces: [normal, uAxis, vAxis, 4 vertex indices, faceValue (opposite faces sum to 7!)]
 type DieFaceDef = {
   val: number;
   n: [number, number, number];
@@ -226,7 +251,6 @@ function rot3D(
   ry: number,
   rz: number,
 ): [number, number, number] {
-  // Rx -> Ry -> Rz so at rx=targetRx, ry=targetRy, local face normal aligns with +Z before Rz yaw!
   const cx = Math.cos(rx);
   const sx = Math.sin(rx);
   const y1 = y * cx - z * sx;
@@ -252,21 +276,31 @@ export class DioramaRenderer {
   rects: TileRect[] = [];
   private halfW = 117;
   private halfH = 117;
-  private groundW = 326;
+  private groundW = 326; // world units
   private groundH = 326;
-  private zoom = 1;
+  private texW = 978; // pixel resolution of groundCanvas (groundW * GROUND_RES)
+  private texH = 978;
+  private zoom = 1.8;
+  private dpr = 1;
   private countryId: CountryId = 'vn';
 
   private groundCanvas: HTMLCanvasElement;
   private groundCtx: CanvasRenderingContext2D;
   private groundPixels: Uint32Array = new Uint32Array(0);
+  private groundPixelsDirty = true;
+
+  private fpvCanvas: HTMLCanvasElement;
+  private fpvCtx: CanvasRenderingContext2D;
   private fpvFloorImg: ImageData | null = null;
+  private fpvBufW = 640;
+  private fpvBufH = 400;
+
   private lightCanvas: HTMLCanvasElement;
   private lightCtx: CanvasRenderingContext2D;
+  private lightScale = 0.5;
 
-  private gw = 480;
-  private gh = 360;
-  private scaleK = 2;
+  private gw = 1280; // CSS logical viewport width
+  private gh = 800;
 
   viewMode: ViewMode = 'diorama';
   private fpvX = 100;
@@ -274,7 +308,7 @@ export class DioramaRenderer {
   private fpvZ = 14;
   private fpvYaw = Math.PI;
   private fpvBank = 0;
-  fpvLookOffset = 0; // Free 360-deg head-turn offset in FPV (drag or arrow keys)
+  fpvLookOffset = 0;
   private fpvInit = false;
   private fpvSignHits: Array<{ x: number; y: number; w: number; h: number; tile: number }> = [];
 
@@ -307,11 +341,13 @@ export class DioramaRenderer {
 
     this.groundCanvas = document.createElement('canvas');
     this.groundCtx = this.groundCanvas.getContext('2d')!;
+    this.fpvCanvas = document.createElement('canvas');
+    this.fpvCtx = this.fpvCanvas.getContext('2d')!;
     this.lightCanvas = document.createElement('canvas');
     this.lightCtx = this.lightCanvas.getContext('2d')!;
 
-    this.configureBoard(countryId, board);
     this.resize();
+    this.configureBoard(countryId, board);
   }
 
   configureBoard(countryId: CountryId, board: Tile[]): void {
@@ -322,8 +358,10 @@ export class DioramaRenderer {
     this.halfH = layout.halfH;
     this.groundW = Math.ceil((this.halfW + SKIRT_PAD) * 2);
     this.groundH = Math.ceil((this.halfH + SKIRT_PAD) * 2);
-    this.groundCanvas.width = this.groundW;
-    this.groundCanvas.height = this.groundH;
+    this.texW = this.groundW * GROUND_RES;
+    this.texH = this.groundH * GROUND_RES;
+    this.groundCanvas.width = this.texW;
+    this.groundCanvas.height = this.texH;
     this.updateZoom();
     this.paintBaseGround(board);
     this.populateScenery();
@@ -331,44 +369,48 @@ export class DioramaRenderer {
 
   private updateZoom(): void {
     const maxSpan = Math.max(this.groundW, this.groundH);
-    const fitW = (this.gw * 0.88) / (maxSpan * 1.16);
-    const fitH = (this.gh * 0.84) / (maxSpan * SQ * 1.18);
-    this.zoom = Math.max(0.42, Math.min(1.06, Math.min(fitW, fitH)));
+    const fitW = (this.gw * 0.88) / (maxSpan * 1.15);
+    const fitH = (this.gh * 0.85) / (maxSpan * SQ * 1.17);
+    this.zoom = Math.max(0.55, Math.min(3.4, Math.min(fitW, fitH)));
   }
 
   resize(): void {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const targetH = vw > vh ? 420 : 480;
-    let k = Math.max(1, Math.floor(vh / targetH));
-    let gw = Math.ceil(vw / k);
-    let gh = Math.ceil(vh / k);
-    while (gw * gh > MAX_GAME_PIXELS && k < 8) {
-      k++;
-      gw = Math.ceil(vw / k);
-      gh = Math.ceil(vh / k);
-    }
-    this.scaleK = k;
-    this.gw = gw;
-    this.gh = gh;
-    this.canvas.width = gw;
-    this.canvas.height = gh;
-    this.canvas.style.width = `${gw * k}px`;
-    this.canvas.style.height = `${gh * k}px`;
-    this.lightCanvas.width = gw;
-    this.lightCanvas.height = gh;
-    this.fpvFloorImg = this.ctx.createImageData(gw, gh);
+    const vw = Math.max(320, window.innerWidth);
+    const vh = Math.max(320, window.innerHeight);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+    this.dpr = dpr;
+    this.gw = vw;
+    this.gh = vh;
+    this.canvas.width = Math.round(vw * dpr);
+    this.canvas.height = Math.round(vh * dpr);
+    this.canvas.style.width = `${vw}px`;
+    this.canvas.style.height = `${vh}px`;
+
+    this.lightScale = 0.5;
+    this.lightCanvas.width = Math.max(1, Math.ceil(vw * this.lightScale));
+    this.lightCanvas.height = Math.max(1, Math.ceil(vh * this.lightScale));
+
+    // Smooth intermediate Mode-7 floor resolution (fast scanline + bilinear HiDPI upscale)
+    const fpvTargetW = Math.min(760, Math.ceil(vw * 0.68));
+    const fpvTargetH = Math.max(180, Math.round((fpvTargetW * vh) / vw));
+    this.fpvBufW = fpvTargetW;
+    this.fpvBufH = fpvTargetH;
+    this.fpvCanvas.width = fpvTargetW;
+    this.fpvCanvas.height = fpvTargetH;
+    this.fpvFloorImg = this.fpvCtx.createImageData(fpvTargetW, fpvTargetH);
+
     this.updateZoom();
   }
 
   private paintBaseGround(board: Tile[]): void {
     const pack = COUNTRIES[this.countryId];
     const g = this.groundCtx;
-    const W = this.groundW;
-    const H = this.groundH;
-    const cx0 = W / 2;
-    const cy0 = H / 2;
-    const img = g.createImageData(W, H);
+    const TW = this.texW;
+    const TH = this.texH;
+    const cx0 = this.groundW / 2;
+    const cy0 = this.groundH / 2;
+    const img = g.createImageData(TW, TH);
     const d = img.data;
 
     const zoneRamps = pack.zones.map((z) => z.ground.map(hexToRgb));
@@ -376,12 +418,15 @@ export class DioramaRenderer {
     const shoreRamp = pack.shore.map(hexToRgb);
     const innerW = Math.max(24, this.halfW - 2 * U);
     const innerH = Math.max(24, this.halfH - 2 * U);
-    const lakeR = Math.min(innerW, innerH) * 0.42;
+    const lakeR = Math.min(innerW, innerH) * 0.43;
 
-    for (let py = 0; py < H; py++) {
-      const wy = py - cy0;
-      for (let px = 0; px < W; px++) {
-        const wx = px - cx0;
+    // Smooth multi-octave natural terrain painting at 3x resolution
+    for (let py = 0; py < TH; py++) {
+      const wy = py / GROUND_RES - cy0;
+      for (let px = 0; px < TW; px++) {
+        const wx = px / GROUND_RES - cx0;
+
+        // Soft angular blend between the 4 regional biomes
         const angle = Math.atan2(wy / this.halfH, wx / this.halfW);
         let zoneIdx = 0;
         if (angle >= Math.PI * 0.25 && angle < Math.PI * 0.75) zoneIdx = 0;
@@ -389,118 +434,253 @@ export class DioramaRenderer {
         else if (angle >= -Math.PI * 0.75 && angle < -Math.PI * 0.25) zoneIdx = 2;
         else zoneIdx = 3;
 
-        const lakeDist = Math.hypot(wx * 0.94, wy * 1.08) + (hash2(px >> 2, py >> 2, 91) - 0.5) * 9;
-        const n = hash2(px >> 3, py >> 3, 17) * 0.6 + hash2(px >> 1, py >> 1, 53) * 0.4;
-        const bayer = BAYER4[py & 3][px & 3] / 16 - 0.5;
-        const stepIdx = Math.max(0, Math.min(3, Math.floor((n + bayer * 0.28) * 4)));
+        const n = fbm2(wx, wy, 17);
+        const shoreWarp = (smoothNoise(wx * 0.08, wy * 0.08, 91) - 0.5) * 9;
+        const lakeDist = Math.hypot(wx * 0.94, wy * 1.08) + shoreWarp;
 
-        let rgb = zoneRamps[zoneIdx][stepIdx];
-        const inCourtyard = Math.abs(wx) < innerW - 4 && Math.abs(wy) < innerH - 4;
+        // Subtle directional sun gradient across the whole maquette (-wx, -wy brighter)
+        const sunSlope = 1 + (-wx / this.groundW - wy / this.groundH) * 0.1;
+        let rgb = sampleRamp(zoneRamps[zoneIdx], n);
+
+        const inCourtyard = Math.abs(wx) < innerW - 3 && Math.abs(wy) < innerH - 3;
         const dicePadDist = Math.hypot(wx, wy - 4);
-        if (inCourtyard && dicePadDist < 20) {
-          // Dedicated central stone dice-rolling island surrounded by the lake
-          rgb = shoreRamp[Math.min(3, stepIdx + 1)];
+        if (inCourtyard && dicePadDist < 20.5) {
+          // Carved stone central dice plaza with subtle circular ring inlay
+          const ring = Math.abs(dicePadDist - 16.5) < 0.9 ? 0.18 : 0;
+          rgb = sampleRamp(shoreRamp, Math.min(1, 0.55 + n * 0.35 - ring));
         } else if (inCourtyard && lakeDist < lakeR) {
-          const wIdx = Math.max(0, Math.min(3, Math.floor((lakeDist / lakeR + bayer * 0.2) * 4)));
-          rgb = waterRamp[wIdx];
-        } else if (inCourtyard && lakeDist < lakeR + 6) {
-          rgb = shoreRamp[stepIdx];
+          const depthT = Math.max(0, Math.min(1, (lakeDist / lakeR) * 0.85 + n * 0.2));
+          rgb = sampleRamp(waterRamp, depthT);
+        } else if (inCourtyard && lakeDist < lakeR + 6.5) {
+          const sandT = (lakeDist - lakeR) / 6.5;
+          const sand = sampleRamp(shoreRamp, 0.35 + n * 0.5);
+          rgb = [
+            Math.round(sand[0] * (1 - sandT * 0.35) + rgb[0] * (sandT * 0.35)),
+            Math.round(sand[1] * (1 - sandT * 0.35) + rgb[1] * (sandT * 0.35)),
+            Math.round(sand[2] * (1 - sandT * 0.35) + rgb[2] * (sandT * 0.35)),
+          ];
         }
 
-        // Decorative outer coastal water moat corners for island/harbor vibe
-        const outerEdgeDist = Math.max(Math.abs(wx) - (this.halfW + SKIRT_PAD - 10), Math.abs(wy) - (this.halfH + SKIRT_PAD - 10));
-        if (outerEdgeDist > 0) {
-          rgb = waterRamp[Math.min(3, stepIdx)];
+        const outerEdgeDist = Math.max(
+          Math.abs(wx) - (this.halfW + SKIRT_PAD - 11),
+          Math.abs(wy) - (this.halfH + SKIRT_PAD - 11),
+        );
+        if (outerEdgeDist > -3) {
+          if (outerEdgeDist > 0) {
+            const seaT = Math.max(0, Math.min(1, 0.8 - outerEdgeDist * 0.06 + n * 0.2));
+            rgb = sampleRamp(waterRamp, seaT);
+          } else {
+            rgb = sampleRamp(shoreRamp, 0.4 + n * 0.4);
+          }
         }
 
-        const i = (py * W + px) * 4;
-        d[i] = rgb[0];
-        d[i + 1] = rgb[1];
-        d[i + 2] = rgb[2];
+        const i = (py * TW + px) * 4;
+        d[i] = Math.min(255, Math.round(rgb[0] * sunSlope));
+        d[i + 1] = Math.min(255, Math.round(rgb[1] * sunSlope));
+        d[i + 2] = Math.min(255, Math.round(rgb[2] * sunSlope));
         d[i + 3] = 255;
       }
     }
     g.putImageData(img, 0, 0);
 
     const temp = document.createElement('canvas');
-    temp.width = W;
-    temp.height = H;
+    temp.width = TW;
+    temp.height = TH;
     temp.getContext('2d')!.putImageData(img, 0, 0);
 
+    // Draw high-res 2.5D architectural board curbing & beveled tiles in world coords scaled by GROUND_RES
     g.save();
+    g.scale(GROUND_RES, GROUND_RES);
     g.translate(cx0, cy0);
-    g.fillStyle = '#181a24';
-    g.fillRect(-this.halfW - 3, -this.halfH - 3, this.halfW * 2 + 6, this.halfH * 2 + 6);
+    g.imageSmoothingEnabled = true;
+
+    // Soft ambient shadow around outer board curb
+    g.save();
+    g.shadowColor = 'rgba(0, 0, 0, 0.52)';
+    g.shadowBlur = 8 * GROUND_RES;
+    g.shadowOffsetX = 2 * GROUND_RES;
+    g.shadowOffsetY = 2 * GROUND_RES;
+    g.fillStyle = '#222634';
+    g.beginPath();
+    g.roundRect(-this.halfW - 3.5, -this.halfH - 3.5, this.halfW * 2 + 7, this.halfH * 2 + 7, 4);
+    g.fill();
     g.restore();
 
-    // Restore inner courtyard terrain
-    g.drawImage(
-      temp,
-      cx0 - innerW,
-      cy0 - innerH,
-      innerW * 2,
-      innerH * 2,
-      cx0 - innerW,
-      cy0 - innerH,
-      innerW * 2,
-      innerH * 2,
-    );
+    // Dark slate road bed beneath tiles
+    g.fillStyle = '#242836';
+    g.beginPath();
+    g.roundRect(-this.halfW - 2.5, -this.halfH - 2.5, this.halfW * 2 + 5, this.halfH * 2 + 5, 3);
+    g.fill();
+    g.restore();
+
+    // Restore inner courtyard high-res terrain
+    const ixPx = Math.round((cx0 - innerW) * GROUND_RES);
+    const iyPx = Math.round((cy0 - innerH) * GROUND_RES);
+    const iwPx = Math.round(innerW * 2 * GROUND_RES);
+    const ihPx = Math.round(innerH * 2 * GROUND_RES);
+    g.drawImage(temp, ixPx, iyPx, iwPx, ihPx, ixPx, iyPx, iwPx, ihPx);
 
     g.save();
+    g.scale(GROUND_RES, GROUND_RES);
     g.translate(cx0, cy0);
-    g.strokeStyle = '#181a24';
-    g.lineWidth = 2;
-    g.strokeRect(-innerW, -innerH, innerW * 2, innerH * 2);
 
+    // Inner stone curb & inner contact shadow
+    g.strokeStyle = 'rgba(12, 14, 22, 0.55)';
+    g.lineWidth = 2.4;
+    g.strokeRect(-innerW, -innerH, innerW * 2, innerH * 2);
+    g.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+    g.lineWidth = 0.8;
+    g.strokeRect(-innerW - 1, -innerH - 1, innerW * 2 + 2, innerH * 2 + 2);
+
+    // Sculpted 3D beveled parchment/resin board tiles
     for (let i = 0; i < board.length; i++) {
       const t = board[i];
       const r = this.rects[i];
-      const x0 = r.cx - r.w / 2;
-      const y0 = r.cy - r.h / 2;
+      const x0 = r.cx - r.w / 2 + 0.7;
+      const y0 = r.cy - r.h / 2 + 0.7;
+      const tw = r.w - 1.4;
+      const th = r.h - 1.4;
 
-      g.fillStyle = r.isCorner ? '#e8e2cf' : '#f3f0e6';
-      g.fillRect(x0 + 1, y0 + 1, r.w - 2, r.h - 2);
+      // Subtle tile elevation shadow
+      g.fillStyle = 'rgba(10, 12, 18, 0.45)';
+      g.beginPath();
+      g.roundRect(x0 + 0.45, y0 + 0.55, tw, th, 1.6);
+      g.fill();
 
-      g.fillStyle = '#8e897c';
-      g.fillRect(x0 + 2, y0 + 2, 1, 1);
-      g.fillRect(x0 + r.w - 3, y0 + 2, 1, 1);
-      g.fillRect(x0 + 2, y0 + r.h - 3, 1, 1);
-      g.fillRect(x0 + r.w - 3, y0 + r.h - 3, 1, 1);
+      // Smooth warm ivory-parchment gradient face
+      const tileGrad = g.createLinearGradient(x0, y0, x0 + tw, y0 + th);
+      if (r.isCorner) {
+        tileGrad.addColorStop(0, '#f3eee0');
+        tileGrad.addColorStop(1, '#ddd5c1');
+      } else {
+        tileGrad.addColorStop(0, '#fbf9f2');
+        tileGrad.addColorStop(1, '#e8e2d0');
+      }
+      g.fillStyle = tileGrad;
+      g.beginPath();
+      g.roundRect(x0, y0, tw, th, 1.5);
+      g.fill();
 
+      // Top-left sunlit bevel highlight
+      g.strokeStyle = 'rgba(255, 255, 255, 0.7)';
+      g.lineWidth = 0.55;
+      g.beginPath();
+      g.roundRect(x0 + 0.3, y0 + 0.3, tw - 0.6, th - 0.6, 1.3);
+      g.stroke();
+
+      // Property district glossy color bar
       if ('group' in t) {
-        g.fillStyle = GROUP_META[t.group]?.color ?? '#9ba1ae';
-        const band = 5;
-        if (r.edge === 0) g.fillRect(x0 + 1, y0 + 1, r.w - 2, band);
-        else if (r.edge === 1) g.fillRect(x0 + r.w - 1 - band, y0 + 1, band, r.h - 2);
-        else if (r.edge === 2) g.fillRect(x0 + 1, y0 + r.h - 1 - band, r.w - 2, band);
-        else g.fillRect(x0 + 1, y0 + 1, band, r.h - 2);
+        const baseCol = GROUP_META[t.group]?.color ?? '#9ba1ae';
+        const band = 5.2;
+        let bx = x0 + 0.5;
+        let by = y0 + 0.5;
+        let bw = tw - 1;
+        let bh = band;
+        if (r.edge === 1) {
+          bx = x0 + tw - 0.5 - band;
+          by = y0 + 0.5;
+          bw = band;
+          bh = th - 1;
+        } else if (r.edge === 2) {
+          bx = x0 + 0.5;
+          by = y0 + th - 0.5 - band;
+          bw = tw - 1;
+          bh = band;
+        } else if (r.edge === 3) {
+          bx = x0 + 0.5;
+          by = y0 + 0.5;
+          bw = band;
+          bh = th - 1;
+        }
+        g.fillStyle = baseCol;
+        g.beginPath();
+        g.roundRect(bx, by, bw, bh, 0.9);
+        g.fill();
+
+        // Glossy top sheen on color band
+        g.fillStyle = 'rgba(255, 255, 255, 0.24)';
+        g.fillRect(bx + 0.4, by + 0.4, bw > bh ? bw - 0.8 : bw * 0.4, bw > bh ? bh * 0.38 : bh - 0.8);
       } else if (t.kind === 'go') {
         g.fillStyle = '#ff5a1f';
-        g.fillRect(x0 + 4, y0 + 4, r.w - 8, r.h - 8);
-        g.fillStyle = '#f3f0e6';
-        g.fillRect(x0 + 8, y0 + 8, r.w - 16, r.h - 16);
+        g.beginPath();
+        g.roundRect(x0 + 3.5, y0 + 3.5, tw - 7, th - 7, 3);
+        g.fill();
+        g.fillStyle = '#fbf8f0';
+        g.beginPath();
+        g.arc(r.cx, r.cy, 7.5, 0, Math.PI * 2);
+        g.fill();
+        g.fillStyle = '#ff5a1f';
+        g.font = '900 7px "Saira Extra Condensed", sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillText('GO', r.cx, r.cy + 0.5);
       } else if (t.kind === 'jail' || t.kind === 'gotojail') {
-        g.fillStyle = '#272b38';
-        for (let b = 5; b < r.w - 5; b += 4) {
-          g.fillRect(x0 + b, y0 + 5, 2, r.h - 10);
+        g.fillStyle = '#2d3242';
+        g.beginPath();
+        g.roundRect(x0 + 4, y0 + 4, tw - 8, th - 8, 2);
+        g.fill();
+        g.strokeStyle = '#cfd6e3';
+        g.lineWidth = 1.1;
+        for (let b = 7; b <= tw - 7; b += 3.8) {
+          g.beginPath();
+          g.moveTo(x0 + b, y0 + 5.5);
+          g.lineTo(x0 + b, y0 + th - 5.5);
+          g.stroke();
         }
       } else if (t.kind === 'chance' || t.kind === 'chest') {
-        g.fillStyle = t.kind === 'chance' ? '#ff5a1f' : '#ffd23f';
-        g.fillRect(x0 + 3, y0 + 3, r.w - 6, r.h - 6);
-        g.fillStyle = '#f3f0e6';
-        g.fillRect(x0 + 5, y0 + 5, r.w - 10, r.h - 10);
+        const accent = t.kind === 'chance' ? '#ff5a1f' : '#e3a812';
+        g.strokeStyle = accent;
+        g.lineWidth = 1.3;
+        g.beginPath();
+        g.roundRect(x0 + 2.4, y0 + 2.4, tw - 4.8, th - 4.8, 1.5);
+        g.stroke();
+        g.fillStyle = accent;
+        g.font = '900 9px "Saira Extra Condensed", sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillText(t.kind === 'chance' ? '?' : '★', r.cx, r.cy);
       } else if (t.kind === 'tax') {
-        g.fillStyle = '#ff5a5a';
-        g.fillRect(x0 + 3, y0 + r.h / 2 - 2, r.w - 6, 4);
+        g.fillStyle = '#e03e3e';
+        g.beginPath();
+        g.moveTo(r.cx, r.cy - 4.5);
+        g.lineTo(r.cx + 4.5, r.cy);
+        g.lineTo(r.cx, r.cy + 4.5);
+        g.lineTo(r.cx - 4.5, r.cy);
+        g.closePath();
+        g.fill();
+      } else if (t.kind === 'free') {
+        g.strokeStyle = '#3b8c6e';
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.arc(r.cx, r.cy, 8.5, 0, Math.PI * 2);
+        g.stroke();
+      }
+
+      // Metallic brass corner rivets
+      for (const [rx, ry] of [
+        [x0 + 1.8, y0 + 1.8],
+        [x0 + tw - 1.8, y0 + 1.8],
+        [x0 + 1.8, y0 + th - 1.8],
+        [x0 + tw - 1.8, y0 + th - 1.8],
+      ]) {
+        g.fillStyle = '#8b8577';
+        g.beginPath();
+        g.arc(rx, ry, 0.65, 0, Math.PI * 2);
+        g.fill();
+        g.fillStyle = '#fffdf7';
+        g.beginPath();
+        g.arc(rx - 0.2, ry - 0.2, 0.25, 0, Math.PI * 2);
+        g.fill();
       }
     }
     g.restore();
-    this.refreshGroundPixels();
+    this.groundPixelsDirty = true;
   }
 
   private refreshGroundPixels(): void {
-    const raw = this.groundCtx.getImageData(0, 0, this.groundW, this.groundH);
+    const raw = this.groundCtx.getImageData(0, 0, this.texW, this.texH);
     this.groundPixels = new Uint32Array(raw.data.buffer);
+    this.groundPixelsDirty = false;
   }
 
   stampFootprint(tileIdx: number): void {
@@ -508,15 +688,18 @@ export class DioramaRenderer {
     if (!r) return;
     const g = this.groundCtx;
     g.save();
+    g.scale(GROUND_RES, GROUND_RES);
     g.translate(this.groundW / 2 + r.cx, this.groundH / 2 + r.cy);
-    g.fillStyle = 'rgba(58, 46, 34, 0.08)';
+    g.fillStyle = 'rgba(72, 58, 42, 0.07)';
     for (let i = 0; i < 4; i++) {
-      const ox = (Math.random() - 0.5) * (r.w * 0.5);
-      const oy = (Math.random() - 0.5) * (r.h * 0.5);
-      g.fillRect(Math.round(ox), Math.round(oy), 2, 2);
+      const ox = (Math.random() - 0.5) * (r.w * 0.45);
+      const oy = (Math.random() - 0.5) * (r.h * 0.45);
+      g.beginPath();
+      g.arc(ox, oy, 1.1, 0, Math.PI * 2);
+      g.fill();
     }
     g.restore();
-    this.refreshGroundPixels();
+    this.groundPixelsDirty = true;
   }
 
   private populateScenery(): void {
@@ -526,18 +709,16 @@ export class DioramaRenderer {
     const innerH = Math.max(30, this.halfH - 2 * U);
 
     const list: SceneryProp[] = [];
-    // 1. Center lake landmark positioned behind the stone dice pad so 2.5D dice never clip into tall monuments
     list.push({ wx: -2, wy: -25, model: P[pack.centerProp], qOffset: 0 });
     if (pack.centerProp !== 'boat') {
       list.push({ wx: 26, wy: -10, model: P.boat, qOffset: 1 });
     }
 
-    // 2. Four inner courtyard regional landmarks + regional flora clusters
     const qAnchors: Array<[number, number, number]> = [
-      [innerW * 0.25, innerH * 0.66, 0], // Zone 0 (South)
-      [-innerW * 0.66, innerH * 0.14, 1], // Zone 1 (West)
-      [-innerW * 0.16, -innerH * 0.66, 2], // Zone 2 (North)
-      [innerW * 0.66, -innerH * 0.14, 3], // Zone 3 (East)
+      [innerW * 0.25, innerH * 0.66, 0],
+      [-innerW * 0.66, innerH * 0.14, 1],
+      [-innerW * 0.16, -innerH * 0.66, 2],
+      [innerW * 0.66, -innerH * 0.14, 3],
     ];
 
     for (const [ax, ay, z] of qAnchors) {
@@ -547,7 +728,6 @@ export class DioramaRenderer {
       list.push({ wx: ax + 20, wy: ay + (z % 2 === 0 ? -4 : 18), model: flora, qOffset: (z + 2) & 3 });
     }
 
-    // 3. Inner corner streetlamps & cheering townsfolk
     const lx = innerW - 8;
     const ly = innerH - 8;
     this.lampCoords = [
@@ -564,33 +744,27 @@ export class DioramaRenderer {
     list.push({ wx: 12, wy: -innerH + 7, model: this.catalog.spectator[0], qOffset: 2, isSpectator: true });
     list.push({ wx: innerW - 7, wy: 16, model: this.catalog.spectator[0], qOffset: 3, isSpectator: true });
 
-    // 4. Outer Map Skirt Scenery around ALL 4 sides outside the board!
     const outX = this.halfW + 19;
     const outY = this.halfH + 19;
     const stepSpanX = Math.max(36, (this.halfW * 1.7) / 4);
     const stepSpanY = Math.max(36, (this.halfH * 1.7) / 4);
 
-    // South outer skirt (Zone 0)
     for (let x = -this.halfW + 20, k = 0; x <= this.halfW - 20; x += stepSpanX, k++) {
       const m = k === 2 ? P[pack.zoneLandmarks[0]] : P[pack.zoneFlora[0]];
       list.push({ wx: x, wy: outY + (k % 2) * 7, model: m, qOffset: k & 3 });
     }
-    // North outer skirt (Zone 2)
     for (let x = -this.halfW + 24, k = 0; x <= this.halfW - 20; x += stepSpanX, k++) {
       const m = k === 1 ? P[pack.zoneLandmarks[2]] : P[pack.zoneFlora[2]];
       list.push({ wx: x, wy: -outY - (k % 2) * 7, model: m, qOffset: (k + 2) & 3 });
     }
-    // West outer skirt (Zone 1)
     for (let y = -this.halfH + 24, k = 0; y <= this.halfH - 24; y += stepSpanY, k++) {
       const m = k === 2 ? P[pack.zoneLandmarks[1]] : P[pack.zoneFlora[1]];
       list.push({ wx: -outX - (k % 2) * 7, wy: y, model: m, qOffset: 1 });
     }
-    // East outer skirt (Zone 3)
     for (let y = -this.halfH + 24, k = 0; y <= this.halfH - 24; y += stepSpanY, k++) {
       const m = k === 1 ? P[pack.zoneLandmarks[3]] : P[pack.zoneFlora[3]];
       list.push({ wx: outX + (k % 2) * 7, wy: y, model: m, qOffset: 3 });
     }
-    // 4 Outer corners flora/lamps
     for (const [cx, cy, z] of [
       [outX - 4, outY - 4, 0],
       [-outX + 4, outY - 4, 1],
@@ -690,7 +864,7 @@ export class DioramaRenderer {
   }
 
   private get centerScreen(): [number, number] {
-    return [Math.floor(this.gw / 2), Math.floor(this.gh * 0.5)];
+    return [this.gw * 0.5, this.gh * 0.5];
   }
 
   worldToScreen(wx: number, wy: number, wz = 0): [number, number] {
@@ -708,8 +882,7 @@ export class DioramaRenderer {
   }
 
   worldToDom(wx: number, wy: number, wz = 0): [number, number] {
-    const [sx, sy] = this.worldToScreen(wx, wy, wz);
-    return [sx * this.scaleK, sy * this.scaleK];
+    return this.worldToScreen(wx, wy, wz);
   }
 
   tileToDom(tileIdx: number): [number, number] {
@@ -719,8 +892,8 @@ export class DioramaRenderer {
 
   screenDomToTile(clientX: number, clientY: number): number | null {
     const rect = this.canvas.getBoundingClientRect();
-    const sx = (clientX - rect.left) / this.scaleK;
-    const sy = (clientY - rect.top) / this.scaleK;
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
 
     if (this.viewMode === 'fpv') {
       for (let i = this.fpvSignHits.length - 1; i >= 0; i--) {
@@ -950,8 +1123,13 @@ export class DioramaRenderer {
       this.configureBoard(s.countryId, s.board);
     }
 
+    const ctx = this.ctx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
     const tod = this.activeTimeOfDay(s.round, s.parRounds);
-    const shadowAlpha = tod === 'day' ? 0.3 : tod === 'sunset' ? 0.26 : tod === 'dusk' ? 0.2 : 0.16;
+    const shadowAlpha = tod === 'day' ? 0.32 : tod === 'sunset' ? 0.28 : tod === 'dusk' ? 0.22 : 0.18;
 
     if (this.viewMode === 'fpv') {
       this.syncFpvCamera(s, dt, reducedMotion);
@@ -959,43 +1137,72 @@ export class DioramaRenderer {
       return;
     }
 
-    const ctx = this.ctx;
     const isRotating = this.rotProgress < 1;
     const z = this.zoom;
 
-    ctx.imageSmoothingEnabled = false;
-    ctx.fillStyle = '#11131a';
+    // Warm dark studio tabletop surface vignette behind the 3D maquette
+    const bg = ctx.createRadialGradient(
+      this.gw * 0.45,
+      this.gh * 0.46,
+      40,
+      this.gw * 0.5,
+      this.gh * 0.5,
+      Math.max(this.gw, this.gh) * 0.75,
+    );
+    bg.addColorStop(0, '#1e2333');
+    bg.addColorStop(0.65, '#131621');
+    bg.addColorStop(1, '#0b0d14');
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, this.gw, this.gh);
 
     const shakeMag = this.shake * this.shake * 7;
-    const sxOff = shakeMag > 0 ? Math.round((Math.random() - 0.5) * 2 * shakeMag) : 0;
-    const syOff = shakeMag > 0 ? Math.round((Math.random() - 0.5) * 2 * shakeMag) : 0;
+    const sxOff = shakeMag > 0 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
+    const syOff = shakeMag > 0 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
 
     ctx.save();
     ctx.translate(sxOff, syOff);
 
     const [cx, cy] = this.centerScreen;
 
-    // Diorama pedestal thickness
+    // Soft studio drop shadow + layered 3D wood/slate architectural maquette base slab
+    ctx.save();
+    ctx.translate(cx + 4 * z, cy + 12 * z);
+    ctx.scale(z, SQ * z);
+    ctx.rotate(this.camAngle);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = 22;
+    ctx.beginPath();
+    ctx.roundRect(-this.groundW / 2 - 2, -this.groundH / 2 - 2, this.groundW + 4, this.groundH + 4, 7);
+    ctx.fill();
+    ctx.restore();
+
     for (const [dy, col, pad] of [
-      [5, '#090a0f', 2],
-      [3, '#1f2330', 0],
+      [8, '#161923', 3.5],
+      [5.5, '#292e3f', 2.5],
+      [3, '#3b4259', 1.2],
     ] as const) {
       ctx.save();
-      ctx.translate(cx, cy + dy);
+      ctx.translate(cx, cy + dy * z * 0.6);
       ctx.scale(z, SQ * z);
       ctx.rotate(this.camAngle);
       ctx.fillStyle = col;
-      ctx.fillRect(-this.groundW / 2 - pad, -this.groundH / 2 - pad, this.groundW + pad * 2, this.groundH + pad * 2);
+      ctx.beginPath();
+      ctx.roundRect(-this.groundW / 2 - pad, -this.groundH / 2 - pad, this.groundW + pad * 2, this.groundH + pad * 2, 6);
+      ctx.fill();
       ctx.restore();
     }
 
-    // Ground + board plates
+    // Main hi-res diorama ground + animated water shimmer + board overlays
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(z, SQ * z);
     ctx.rotate(this.camAngle);
-    ctx.drawImage(this.groundCanvas, -this.groundW / 2, -this.groundH / 2);
+    ctx.beginPath();
+    ctx.roundRect(-this.groundW / 2, -this.groundH / 2, this.groundW, this.groundH, 5);
+    ctx.clip();
+    ctx.drawImage(this.groundCanvas, -this.groundW / 2, -this.groundH / 2, this.groundW, this.groundH);
+    this.drawAnimatedWaterRipples(ctx);
     this.drawBoardOverlays(ctx, s, rb);
     ctx.restore();
 
@@ -1011,13 +1218,15 @@ export class DioramaRenderer {
     const houses = this.catalog.housesFor(s.countryId);
 
     const cheering = this.cheerTimer > 0 && Math.floor(performance.now() / 160) % 2 === 0;
+    const waveBob = Math.sin(performance.now() * 0.0028) * 0.7;
     for (const p of this.props) {
-      const [px, py] = this.worldToScreen(p.wx, p.wy);
+      const isBoat = p.model === this.catalog.props.boat;
+      const [px, py] = this.worldToScreen(p.wx, p.wy, isBoat ? waveBob : 0);
       const model = p.isSpectator ? this.catalog.spectator[cheering ? 1 : 0] : p.model;
       const cardIdx = isRotating ? null : (((p.qOffset - this.quarter) % 4) + 4) % 4;
       items.push({
-        sx: Math.round(px),
-        sy: Math.round(py),
+        sx: px,
+        sy: py,
         model,
         qIndex: cardIdx,
         angle: this.camAngle + p.qOffset * (Math.PI / 2),
@@ -1041,29 +1250,29 @@ export class DioramaRenderer {
           if (this.rising && this.rising.tile === i) {
             const slices = Math.max(1, Math.ceil(model.sz * Math.min(1, this.rising.progress)));
             items.push({
-              sx: Math.round(px),
-              sy: Math.round(py),
+              sx: px,
+              sy: py,
               model,
               qIndex: null,
               angle: worldAngle,
               live: { maxSlices: slices },
             });
           } else {
-            items.push({ sx: Math.round(px), sy: Math.round(py), model, qIndex: cardIdx, angle: worldAngle });
+            items.push({ sx: px, sy: py, model, qIndex: cardIdx, angle: worldAngle });
           }
         }
       } else if (t.kind === 'station' && !s.mortgaged[i]) {
         items.push({
-          sx: Math.round(px),
-          sy: Math.round(py),
+          sx: px,
+          sy: py,
           model: this.catalog.station,
           qIndex: cardIdx,
           angle: worldAngle,
         });
       } else if (t.kind === 'utility' && !s.mortgaged[i]) {
         items.push({
-          sx: Math.round(px),
-          sy: Math.round(py),
+          sx: px,
+          sy: py,
           model: this.catalog.utility,
           qIndex: cardIdx,
           angle: worldAngle,
@@ -1071,7 +1280,6 @@ export class DioramaRenderer {
       }
     }
 
-    // Up to 6 player tokens
     const tokenItems: DrawItem[] = [];
     for (let pIdx = 0; pIdx < s.players.length; pIdx++) {
       const pl = s.players[pIdx];
@@ -1094,8 +1302,8 @@ export class DioramaRenderer {
       const edge = this.rects[pl.pos]?.edge ?? 0;
       const heading = this.camAngle + [Math.PI, -Math.PI / 2, 0, Math.PI / 2][edge];
       const di: DrawItem = {
-        sx: Math.round(px),
-        sy: Math.round(py),
+        sx: px,
+        sy: py,
         model: this.catalog.tokens[pl.pat % this.catalog.tokens.length],
         qIndex: null,
         angle: heading,
@@ -1107,34 +1315,26 @@ export class DioramaRenderer {
 
     items.sort((a, b) => a.sy - b.sy);
 
-    // Shadow pass
+    // Soft blurred shadow pass
     for (const it of items) {
       if (it.qIndex !== null) {
         const b: BakedAngle = it.model.cardinal[it.qIndex];
+        const drawW = (b.shadow.width / b.res) * z;
+        const drawH = (b.shadow.height / b.res) * z;
         ctx.save();
         ctx.globalAlpha = shadowAlpha;
-        ctx.drawImage(
-          b.shadow,
-          Math.round(it.sx - b.sax * z),
-          Math.round(it.sy - b.say * z),
-          Math.round(b.shadow.width * z),
-          Math.round(b.shadow.height * z),
-        );
+        ctx.drawImage(b.shadow, it.sx - b.sax * z, it.sy - b.say * z, drawW, drawH);
         ctx.restore();
       }
     }
 
-    // Body pass
+    // Supersampled 2.5D miniature body pass
     for (const it of items) {
       if (it.qIndex !== null) {
         const b = it.model.cardinal[it.qIndex];
-        ctx.drawImage(
-          b.body,
-          Math.round(it.sx - b.ax * z),
-          Math.round(it.sy - b.ay * z),
-          Math.round(b.body.width * z),
-          Math.round(b.body.height * z),
-        );
+        const drawW = (b.body.width / b.res) * z;
+        const drawH = (b.body.height / b.res) * z;
+        ctx.drawImage(b.body, it.sx - b.ax * z, it.sy - b.ay * z, drawW, drawH);
       } else {
         drawStackLive(ctx, it.model, it.sx, it.sy, it.angle, { ...it.live, shadowAlpha, scale: z });
       }
@@ -1148,26 +1348,53 @@ export class DioramaRenderer {
     }
     ctx.restore();
 
-    // Vivid 2.5D Tumbling & Bouncing Dice in Courtyard!
+    // Sculpted 2.5D Resin Dice in Courtyard
     this.drawDice25D(ctx);
 
     this.drawParticlesAndCoins(ctx);
 
-    if (tod !== 'day') {
+    // Subtle warm top-left sunlight atmospheric bloom in daytime
+    if (tod === 'day') {
+      ctx.save();
+      const sunBloom = ctx.createRadialGradient(0, 0, 10, 0, 0, Math.max(this.gw, this.gh) * 0.72);
+      sunBloom.addColorStop(0, 'rgba(255, 244, 214, 0.12)');
+      sunBloom.addColorStop(1, 'rgba(255, 244, 214, 0)');
+      ctx.fillStyle = sunBloom;
+      ctx.fillRect(0, 0, this.gw, this.gh);
+      ctx.restore();
+    } else {
       this.applyLighting(ctx, s, tod, items);
     }
 
     ctx.restore();
   }
 
+  private drawAnimatedWaterRipples(ctx: CanvasRenderingContext2D): void {
+    const now = performance.now() * 0.0014;
+    const innerW = Math.max(24, this.halfW - 2 * U);
+    const innerH = Math.max(24, this.halfH - 2 * U);
+    const lakeR = Math.min(innerW, innerH) * 0.39;
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.lineWidth = 0.9;
+    for (let k = 0; k < 3; k++) {
+      const phase = ((now * 0.45 + k / 3) % 1);
+      const r = 21 + phase * Math.max(4, lakeR - 21);
+      ctx.globalAlpha = Math.sin(phase * Math.PI) * 0.25;
+      ctx.beginPath();
+      ctx.arc(0, 2, r, 0.2 + k, 1.9 + k);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   private diceBounceCurve(t: number): { zLift: number; squash: number } {
     if (t < 0.46) {
       const u = t / 0.46;
-      // High launch arc peaking around u = 0.45
       return { zLift: Math.sin(u * Math.PI) * 38 + (1 - u) * 10, squash: 0 };
     }
     if (t < 0.51) {
-      // Impact 1 squash!
       const u = (t - 0.46) / 0.05;
       return { zLift: 0, squash: Math.sin(u * Math.PI) * 0.24 };
     }
@@ -1176,7 +1403,6 @@ export class DioramaRenderer {
       return { zLift: Math.sin(u * Math.PI) * 16, squash: 0 };
     }
     if (t < 0.79) {
-      // Impact 2 squash
       const u = (t - 0.75) / 0.04;
       return { zLift: 0, squash: Math.sin(u * Math.PI) * 0.14 };
     }
@@ -1193,7 +1419,6 @@ export class DioramaRenderer {
     if (!dt) return;
 
     const t = Math.max(0, Math.min(1, dt.t));
-    // Launch origin from active roller's edge toward center courtyard
     const launchVectors: Array<[number, number]> = [
       [10, this.halfH * 0.62],
       [-this.halfW * 0.62, 10],
@@ -1202,25 +1427,26 @@ export class DioramaRenderer {
     ];
     const [ox, oy] = launchVectors[dt.fromEdge & 3];
     const landSpots: Array<[number, number]> = [
-      [-15, 9],
-      [15, -5],
+      [-9, 7],
+      [9, 1],
     ];
 
-    // Landing shockwave ring (especially bold golden-orange double wave on Doubles!)
     if (t > 0.46 && t < 0.98) {
       const ringT = (t - 0.46) / 0.52;
-      const [rcx, rcy] = this.worldToScreen(0, 2, 0);
+      const [rcx, rcy] = this.worldToScreen(0, 4, 0);
+      const rad = (12 + ringT * 34) * this.zoom;
       ctx.save();
       ctx.globalAlpha = (1 - ringT) * (dt.isDoubles ? 0.85 : 0.45);
       ctx.strokeStyle = dt.isDoubles ? '#ffd23f' : '#f3f0e6';
-      ctx.lineWidth = dt.isDoubles ? 2.5 : 1.5;
+      ctx.lineWidth = (dt.isDoubles ? 2.4 : 1.4) * Math.min(1.8, this.zoom);
       ctx.beginPath();
-      ctx.ellipse(rcx, rcy, 12 + ringT * 36, (12 + ringT * 36) * SQ, 0, 0, Math.PI * 2);
+      ctx.ellipse(rcx, rcy, rad, rad * SQ, 0, 0, Math.PI * 2);
       ctx.stroke();
       if (dt.isDoubles && ringT > 0.12) {
+        const rad2 = (6 + ringT * 24) * this.zoom;
         ctx.strokeStyle = '#ff5a1f';
         ctx.beginPath();
-        ctx.ellipse(rcx, rcy, 6 + ringT * 26, (6 + ringT * 26) * SQ, 0, 0, Math.PI * 2);
+        ctx.ellipse(rcx, rcy, rad2, rad2 * SQ, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
@@ -1229,14 +1455,12 @@ export class DioramaRenderer {
     for (let idx = 0; idx < 2; idx++) {
       const val = dt.d[idx];
       const [lx, ly] = landSpots[idx];
-      // Stagger second die slightly by 5% for natural organic double-clatter!
       const localT = idx === 0 ? t : Math.max(0, Math.min(1, (t - 0.04) / 0.96));
       const moveEase = 1 - Math.pow(1 - localT, 2.4);
       const spinEase = 1 - Math.pow(1 - localT, 3.1);
 
       const startX = ox + (idx === 0 ? -12 : 12);
       const startY = oy + (idx === 0 ? 8 : -8);
-      // Slight mid-air collision bow outward around t=0.45
       const bow = Math.sin(moveEase * Math.PI) * (idx === 0 ? -7 : 7);
       const wx = startX + (lx - startX) * moveEase + bow;
       const wy = startY + (ly - startY) * moveEase - bow * 0.5;
@@ -1250,19 +1474,25 @@ export class DioramaRenderer {
       const ry = tRy + (1 - spinEase) * Math.PI * 2 * -dir;
       const rz = tRz + (1 - spinEase) * Math.PI * 3 * dir;
 
-      // Ground shadow under die
+      // Soft radial tabletop shadow under die
       const [shx, shy] = this.worldToScreen(wx + zLift * 0.35, wy + zLift * 0.22, 0);
-      const shScale = Math.max(0.45, 1 - zLift / 75) * (8.5 * Math.max(0.82, this.zoom));
+      const shScale = Math.max(0.45, 1 - zLift / 75) * 9.5 * this.zoom;
       ctx.save();
-      ctx.fillStyle = `rgba(10, 11, 18, ${(0.34 * Math.max(0.35, 1 - zLift / 65)).toFixed(2)})`;
+      const sGrad = ctx.createRadialGradient(shx, shy, shScale * 0.1, shx, shy, shScale);
+      const shA = 0.42 * Math.max(0.3, 1 - zLift / 65);
+      sGrad.addColorStop(0, `rgba(8, 10, 18, ${shA.toFixed(2)})`);
+      sGrad.addColorStop(0.65, `rgba(8, 10, 18, ${(shA * 0.5).toFixed(2)})`);
+      sGrad.addColorStop(1, 'rgba(8, 10, 18, 0)');
+      ctx.fillStyle = sGrad;
+      ctx.translate(shx, shy);
+      ctx.scale(1, SQ);
       ctx.beginPath();
-      ctx.ellipse(shx, shy, shScale, shScale * SQ, 0, 0, Math.PI * 2);
+      ctx.arc(0, 0, shScale, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
-      // Airborne motion trail ghost while flying fast
       if (localT > 0.04 && localT < 0.68) {
-        const prevT = Math.max(0, localT - 0.055);
+        const prevT = Math.max(0, localT - 0.05);
         const pm = 1 - Math.pow(1 - prevT, 2.4);
         const ps = 1 - Math.pow(1 - prevT, 3.1);
         const pb = this.diceBounceCurve(prevT);
@@ -1270,7 +1500,7 @@ export class DioramaRenderer {
         const gwy = startY + (ly - startY) * pm;
         const [gsx, gsy] = this.worldToScreen(gwx, gwy, pb.zLift);
         ctx.save();
-        ctx.globalAlpha = 0.22;
+        ctx.globalAlpha = 0.18;
         this.renderSingleCube25D(
           ctx,
           gsx,
@@ -1299,8 +1529,7 @@ export class DioramaRenderer {
     squash: number,
     drawPips: boolean,
   ): void {
-    // Chunky, bold tabletop size so pips read crisply on both mobile & desktop
-    const halfSize = 7.4 * Math.max(0.84, this.zoom);
+    const halfSize = 6.8 * this.zoom;
     const stretchXY = 1 + squash * 0.55;
     const scaleZ = 1 - squash;
 
@@ -1308,22 +1537,20 @@ export class DioramaRenderer {
       const [x3, y3, z3] = rot3D(vx, vy, vz, rx, ry, rz);
       const px = sx + x3 * halfSize * stretchXY;
       const py = sy + y3 * halfSize * stretchXY * SQ - z3 * halfSize * scaleZ;
-      const depth = z3 * 0.72 - y3 * 0.68; // camera looks from +Y/+Z down
+      const depth = z3 * 0.72 - y3 * 0.68;
       return [px, py, depth];
     });
 
-    // View vector in rotated 3D space: camera sees faces whose normal points toward +Z (up) or +Y (front toward viewer)
-    const viewX = 0;
-    const viewY = Math.sqrt(1 - SQ * SQ); // ~0.694
-    const viewZ = SQ; // 0.72
+    const viewY = Math.sqrt(1 - SQ * SQ);
+    const viewZ = SQ;
 
     const visible: Array<{ face: DieFaceDef; depth: number; shade: number }> = [];
     for (const face of DIE_FACES) {
       const [nx, ny, nz] = rot3D(face.n[0], face.n[1], face.n[2], rx, ry, rz);
-      const facing = nx * viewX + ny * viewY + nz * viewZ;
+      const facing = ny * viewY + nz * viewZ;
       if (facing <= 0.02) continue;
       const lightDot = nx * -0.45 + ny * -0.35 + nz * 0.82;
-      const shade = Math.max(0.68, Math.min(1.04, 0.84 + lightDot * 0.2));
+      const shade = Math.max(0.68, Math.min(1.05, 0.85 + lightDot * 0.2));
       const depth =
         (projVerts[face.verts[0]][2] +
           projVerts[face.verts[1]][2] +
@@ -1341,9 +1568,17 @@ export class DioramaRenderer {
       const p2 = projVerts[face.verts[2]];
       const p3 = projVerts[face.verts[3]];
 
-      const r = Math.min(255, Math.round(244 * shade));
-      const g = Math.min(255, Math.round(240 * shade));
-      const b = Math.min(255, Math.round(226 * shade));
+      // Warm ivory/resin surface gradient across each die face
+      const hiR = Math.min(255, Math.round(252 * shade));
+      const hiG = Math.min(255, Math.round(248 * shade));
+      const hiB = Math.min(255, Math.round(236 * shade));
+      const loR = Math.min(255, Math.round(232 * shade));
+      const loG = Math.min(255, Math.round(225 * shade));
+      const loB = Math.min(255, Math.round(208 * shade));
+
+      const fGrad = ctx.createLinearGradient(p0[0], p0[1], p2[0], p2[1]);
+      fGrad.addColorStop(0, `rgb(${hiR},${hiG},${hiB})`);
+      fGrad.addColorStop(1, `rgb(${loR},${loG},${loB})`);
 
       ctx.beginPath();
       ctx.moveTo(p0[0], p0[1]);
@@ -1352,11 +1587,11 @@ export class DioramaRenderer {
       ctx.lineTo(p3[0], p3[1]);
       ctx.closePath();
 
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillStyle = fGrad;
       ctx.fill();
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = Math.max(1.1, 0.9 * this.zoom);
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = 'rgb(22, 20, 34)';
+      ctx.strokeStyle = 'rgba(28, 26, 38, 0.72)';
       ctx.stroke();
 
       if (!drawPips) continue;
@@ -1369,9 +1604,8 @@ export class DioramaRenderer {
       const fcy = sy + ny * halfSize * stretchXY * SQ - nz * halfSize * scaleZ;
 
       const isRed = face.val === 1 || face.val === 4;
-      const pipR = (face.val === 1 ? 2.25 : 1.35) * Math.max(0.84, this.zoom);
+      const pipR = (face.val === 1 ? 2.05 : 1.25) * this.zoom;
 
-      ctx.fillStyle = isRed ? '#d92b1e' : '#161822';
       for (const [pu, pv] of PIP_UV[face.val]) {
         const wx = ux * pu + vx * pv;
         const wy = uy * pu + vy * pv;
@@ -1379,8 +1613,15 @@ export class DioramaRenderer {
         const px = fcx + wx * halfSize * stretchXY;
         const py = fcy + wy * halfSize * stretchXY * SQ - wz * halfSize * scaleZ;
 
+        // Recessed 3D concave rim highlight
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
         ctx.beginPath();
-        ctx.ellipse(px, py, pipR, pipR * 0.86, 0, 0, Math.PI * 2);
+        ctx.ellipse(px + pipR * 0.14, py + pipR * 0.16, pipR, pipR * 0.88, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = isRed ? '#cc2418' : '#181a24';
+        ctx.beginPath();
+        ctx.ellipse(px, py, pipR, pipR * 0.88, 0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -1421,38 +1662,42 @@ export class DioramaRenderer {
           sw = 4;
           sh = r.h - 2;
         }
-        ctx.fillRect(sx, sy, sw, sh);
+        ctx.beginPath();
+        ctx.roundRect(sx, sy, sw, sh, 0.8);
+        ctx.fill();
 
-        ctx.fillStyle = '#11131a';
+        ctx.fillStyle = 'rgba(17, 19, 26, 0.72)';
         if (pat === 1) {
           for (let k = 2; k < Math.max(sw, sh) - 1; k += 4) {
-            if (sw > sh) ctx.fillRect(sx + k, sy, 2, sh);
-            else ctx.fillRect(sx, sy + k, sw, 2);
+            if (sw > sh) ctx.fillRect(sx + k, sy, 1.6, sh);
+            else ctx.fillRect(sx, sy + k, sw, 1.6);
           }
         } else if (pat === 2) {
-          for (let k = 2; k < Math.max(sw, sh) - 1; k += 3) {
-            if (sw > sh) ctx.fillRect(sx + k, sy + 1, 1, 2);
-            else ctx.fillRect(sx + 1, sy + k, 2, 1);
+          for (let k = 2; k < Math.max(sw, sh) - 1; k += 3.2) {
+            ctx.beginPath();
+            if (sw > sh) ctx.arc(sx + k, sy + sh * 0.5, 0.85, 0, Math.PI * 2);
+            else ctx.arc(sx + sw * 0.5, sy + k, 0.85, 0, Math.PI * 2);
+            ctx.fill();
           }
         } else if (pat === 3) {
-          for (let k = 1; k < Math.max(sw, sh) - 1; k += 2) {
-            const off = (k >> 1) & 1;
-            if (sw > sh) ctx.fillRect(sx + k, sy + off * 2, 1, 2);
-            else ctx.fillRect(sx + off * 2, sy + k, 2, 1);
+          for (let k = 1.5; k < Math.max(sw, sh) - 1; k += 2.2) {
+            const off = (Math.floor(k) >> 1) & 1;
+            if (sw > sh) ctx.fillRect(sx + k, sy + off * 2, 1.1, 1.8);
+            else ctx.fillRect(sx + off * 2, sy + k, 1.8, 1.1);
           }
         } else if (pat === 4) {
-          for (let k = 1; k < Math.max(sw, sh) - 1; k += 5) {
+          for (let k = 1.5; k < Math.max(sw, sh) - 1; k += 5) {
             if (sw > sh) ctx.fillRect(sx + k, sy, 1, sh);
             else ctx.fillRect(sx, sy + k, sw, 1);
           }
         } else if (pat === 5) {
-          if (sw > sh) ctx.fillRect(sx + 2, sy + 1, sw - 4, 1);
-          else ctx.fillRect(sx + 1, sy + 2, 1, sh - 4);
+          if (sw > sh) ctx.fillRect(sx + 2, sy + 1.4, sw - 4, 1.1);
+          else ctx.fillRect(sx + 1.4, sy + 2, 1.1, sh - 4);
         }
 
         if (s.mortgaged[i]) {
           ctx.strokeStyle = '#11131a';
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.moveTo(x0 + 3, y0 + 3);
           ctx.lineTo(x0 + r.w - 3, y0 + r.h - 3);
@@ -1467,8 +1712,10 @@ export class DioramaRenderer {
       for (const item of rb) {
         if (item.status !== 'danger' && item.status !== 'free') continue;
         const r = this.rects[item.tile];
-        ctx.fillStyle = item.status === 'danger' ? 'rgba(255, 90, 90, 0.38)' : 'rgba(70, 217, 138, 0.2)';
-        ctx.fillRect(r.cx - r.w / 2 + 2, r.cy - r.h / 2 + 2, r.w - 4, r.h - 4);
+        ctx.fillStyle = item.status === 'danger' ? 'rgba(255, 90, 90, 0.34)' : 'rgba(70, 217, 138, 0.2)';
+        ctx.beginPath();
+        ctx.roundRect(r.cx - r.w / 2 + 1.5, r.cy - r.h / 2 + 1.5, r.w - 3, r.h - 3, 1.2);
+        ctx.fill();
       }
     }
 
@@ -1476,22 +1723,27 @@ export class DioramaRenderer {
       if (idx === null || !this.rects[idx]) continue;
       const r = this.rects[idx];
       ctx.strokeStyle = idx === this.selectedTile ? '#ffd23f' : '#ff5a1f';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(r.cx - r.w / 2 + 0.5, r.cy - r.h / 2 + 0.5, r.w - 1, r.h - 1);
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(r.cx - r.w / 2 + 0.6, r.cy - r.h / 2 + 0.6, r.w - 1.2, r.h - 1.2, 1.5);
+      ctx.stroke();
     }
   }
 
   private drawParticlesAndCoins(ctx: CanvasRenderingContext2D): void {
+    const z = this.viewMode === 'fpv' ? 1.4 : this.zoom;
     for (let i = 0; i < this.pCount; i++) {
       const o = i * P_STRIDE;
       const [sx, sy] = this.worldToScreen(this.pData[o], this.pData[o + 1], this.pData[o + 2]);
       const ratio = Math.max(0, this.pData[o + 9] / this.pData[o + 10]);
       const kind = this.pData[o + 11];
       ctx.save();
-      ctx.globalAlpha = kind === 0 ? ratio * 0.75 : Math.min(1, ratio * 2);
+      ctx.globalAlpha = kind === 0 ? ratio * 0.65 : Math.min(1, ratio * 1.8);
       ctx.fillStyle = `rgb(${this.pData[o + 6] | 0},${this.pData[o + 7] | 0},${this.pData[o + 8] | 0})`;
-      const sz = kind === 0 ? Math.ceil((1 - ratio) * 3 + 1.5) : 3;
-      ctx.fillRect(Math.round(sx - sz / 2), Math.round(sy - sz / 2), sz, sz);
+      const rad = (kind === 0 ? (1 - ratio) * 2.2 + 1.2 : 1.8) * z;
+      ctx.beginPath();
+      ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
 
@@ -1502,14 +1754,25 @@ export class DioramaRenderer {
       const wy = c.ay + (c.by - c.ay) * t;
       const wz = 34 * t * (1 - t);
       const [sx, sy] = this.worldToScreen(wx, wy, wz);
-      ctx.fillStyle = 'rgba(0,0,0,0.28)';
       const [shx, shy] = this.worldToScreen(wx, wy, 0);
-      ctx.fillRect(Math.round(shx - 1), Math.round(shy - 1), 3, 2);
+      const rad = 3.2 * z;
 
-      ctx.fillStyle = '#181a24';
-      ctx.fillRect(Math.round(sx - 2), Math.round(sy - 2), 5, 5);
-      ctx.fillStyle = '#ffd23f';
-      ctx.fillRect(Math.round(sx - 1), Math.round(sy - 1), 3, 3);
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(shx, shy, rad * 0.85, rad * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const coinGrad = ctx.createRadialGradient(sx - rad * 0.3, sy - rad * 0.3, rad * 0.1, sx, sy, rad);
+      coinGrad.addColorStop(0, '#fff4b8');
+      coinGrad.addColorStop(0.55, '#ffd23f');
+      coinGrad.addColorStop(1, '#b87a09');
+      ctx.fillStyle = coinGrad;
+      ctx.strokeStyle = 'rgba(24, 20, 12, 0.75)';
+      ctx.lineWidth = Math.max(1, 0.6 * z);
+      ctx.beginPath();
+      ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
   }
 
@@ -1529,13 +1792,13 @@ export class DioramaRenderer {
     if (tod === 'sunset') {
       ctx.save();
       ctx.globalCompositeOperation = 'multiply';
-      ctx.fillStyle = 'rgb(255, 198, 152)';
+      ctx.fillStyle = 'rgb(255, 202, 158)';
       ctx.fillRect(0, 0, this.gw, this.gh);
       ctx.restore();
 
       ctx.save();
-      const grad = ctx.createLinearGradient(0, 0, this.gw * 0.75, this.gh * 0.85);
-      grad.addColorStop(0, 'rgba(255, 134, 54, 0.22)');
+      const grad = ctx.createLinearGradient(0, 0, this.gw * 0.78, this.gh * 0.85);
+      grad.addColorStop(0, 'rgba(255, 140, 58, 0.24)');
       grad.addColorStop(0.6, 'rgba(255, 90, 31, 0.06)');
       grad.addColorStop(1, 'rgba(20, 16, 36, 0.14)');
       ctx.fillStyle = grad;
@@ -1545,15 +1808,20 @@ export class DioramaRenderer {
     }
 
     const z = this.zoom;
+    const ls = this.lightScale;
+    const lw = this.lightCanvas.width;
+    const lh = this.lightCanvas.height;
     const lc = this.lightCtx;
     lc.globalCompositeOperation = 'source-over';
-    lc.fillStyle = tod === 'dusk' ? 'rgb(154, 150, 186)' : 'rgb(78, 88, 146)';
-    lc.fillRect(0, 0, this.gw, this.gh);
+    lc.fillStyle = tod === 'dusk' ? 'rgb(154, 150, 186)' : 'rgb(76, 86, 144)';
+    lc.fillRect(0, 0, lw, lh);
 
     lc.globalCompositeOperation = 'lighter';
     const addPool = (wx: number, wy: number, wz: number, radius: number, rgba: string) => {
-      const [sx, sy] = this.worldToScreen(wx, wy, wz);
-      const rad = Math.max(8, radius * z);
+      const [sx0, sy0] = this.worldToScreen(wx, wy, wz);
+      const sx = sx0 * ls;
+      const sy = sy0 * ls;
+      const rad = Math.max(8, radius * z * ls);
       const g = lc.createRadialGradient(sx, sy, 1, sx, sy, rad);
       g.addColorStop(0, rgba);
       g.addColorStop(1, 'rgba(0,0,0,0)');
@@ -1562,17 +1830,17 @@ export class DioramaRenderer {
     };
 
     for (const [lx, ly] of this.lampCoords) {
-      addPool(lx, ly, 8, 34, 'rgba(255, 200, 120, 0.52)');
+      addPool(lx, ly, 8, 36, 'rgba(255, 202, 125, 0.54)');
     }
-    addPool(0, 0, 10, 42, 'rgba(255, 196, 130, 0.35)');
+    addPool(0, 0, 10, 44, 'rgba(255, 198, 134, 0.36)');
 
     for (let i = 0; i < s.board.length; i++) {
       if (!s.owner[i] || s.mortgaged[i]) continue;
       const r = this.rects[i];
       const lvl = s.houses[i] || 0;
-      const rad = 18 + lvl * 6;
-      const strength = tod === 'night' ? 0.45 + lvl * 0.1 : 0.3 + lvl * 0.07;
-      addPool(r.cx, r.cy, 4 + lvl * 2, rad, `rgba(255, 212, 132, ${Math.min(0.95, strength)})`);
+      const rad = 20 + lvl * 6.5;
+      const strength = tod === 'night' ? 0.46 + lvl * 0.1 : 0.32 + lvl * 0.07;
+      addPool(r.cx, r.cy, 4 + lvl * 2, rad, `rgba(255, 214, 136, ${Math.min(0.95, strength)})`);
     }
 
     for (let pIdx = 0; pIdx < s.players.length; pIdx++) {
@@ -1580,28 +1848,24 @@ export class DioramaRenderer {
       if (pl.out) continue;
       const [wx, wy] =
         this.hop && this.hop.who === pl.id ? [this.hop.wx, this.hop.wy] : this.tokenWorldPos(pl.pos, pIdx);
-      addPool(wx, wy, 4, 24, 'rgba(255, 236, 175, 0.55)');
+      addPool(wx, wy, 4, 26, 'rgba(255, 236, 178, 0.56)');
     }
 
     ctx.save();
     ctx.globalCompositeOperation = 'multiply';
-    ctx.drawImage(this.lightCanvas, 0, 0);
+    ctx.drawImage(this.lightCanvas, 0, 0, this.gw, this.gh);
     ctx.restore();
 
     ctx.save();
-    ctx.globalAlpha = tod === 'dusk' ? 0.72 : 1;
+    ctx.globalAlpha = tod === 'dusk' ? 0.75 : 1;
     for (const it of items) {
       if (!it.model.hasGlow) continue;
       if (it.qIndex !== null) {
         const b = it.model.cardinal[it.qIndex];
         if (b.glow) {
-          ctx.drawImage(
-            b.glow,
-            Math.round(it.sx - b.ax * z),
-            Math.round(it.sy - b.ay * z),
-            Math.round(b.glow.width * z),
-            Math.round(b.glow.height * z),
-          );
+          const drawW = (b.glow.width / b.res) * z;
+          const drawH = (b.glow.height / b.res) * z;
+          ctx.drawImage(b.glow, it.sx - b.ax * z, it.sy - b.ay * z, drawW, drawH);
         }
       } else {
         drawStackLive(ctx, it.model, it.sx, it.sy, it.angle, { ...it.live, glowPass: true, scale: z });
@@ -1624,7 +1888,7 @@ export class DioramaRenderer {
     const edge = r.edge;
     const edgeYaws = [Math.PI, -Math.PI / 2, 0, Math.PI / 2];
     const baseEdgeYaw = edgeYaws[edge];
-    const targetYaw = baseEdgeYaw + 0.11; // Subtle inward gaze frames both street ahead & courtyard landmarks
+    const targetYaw = baseEdgeYaw + 0.11;
 
     let tx = r.cx;
     let ty = r.cy;
@@ -1635,7 +1899,6 @@ export class DioramaRenderer {
       hopZ = this.hop.zLift;
     }
 
-    // Sit slightly behind the player's tile along street direction at elevated driver eye height
     const camTargetX = tx - Math.cos(baseEdgeYaw) * 11;
     const camTargetY = ty - Math.sin(baseEdgeYaw) * 11;
     const camTargetZ = 14.2 + hopZ * 0.65;
@@ -1681,32 +1944,27 @@ export class DioramaRenderer {
     const pack = COUNTRIES[this.countryId];
 
     const shakeMag = this.shake * this.shake * 6;
-    const sxOff = shakeMag > 0 ? Math.round((Math.random() - 0.5) * 2 * shakeMag) : 0;
-    const syOff = shakeMag > 0 ? Math.round((Math.random() - 0.5) * 2 * shakeMag) : 0;
+    const sxOff = shakeMag > 0 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
+    const syOff = shakeMag > 0 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
 
-    ctx.imageSmoothingEnabled = false;
-
-    // 1. Atmospheric Sky, Celestial Body & Parallax Horizon Hills
-    const sky = ctx.createLinearGradient(0, 0, 0, hor + 2);
-    let fogR = 140;
-    let fogG = 188;
-    let fogB = 224;
+    // 1. HiDPI Sky, Sun/Moon Bloom & Layered Mountain Horizon
+    const sky = ctx.createLinearGradient(0, 0, 0, hor + 4);
+    let fogR = 148;
+    let fogG = 196;
+    let fogB = 230;
     let mulR = 1;
     let mulG = 1;
     let mulB = 1;
 
     if (tod === 'day') {
-      sky.addColorStop(0, '#1f5a96');
-      sky.addColorStop(0.65, '#4c8ec7');
-      sky.addColorStop(1, '#98c7e8');
-      fogR = 148;
-      fogG = 196;
-      fogB = 230;
+      sky.addColorStop(0, '#1c5694');
+      sky.addColorStop(0.6, '#4d92cc');
+      sky.addColorStop(1, '#a6d1ee');
     } else if (tod === 'sunset') {
-      sky.addColorStop(0, '#2c1e4a');
-      sky.addColorStop(0.48, '#9e3842');
-      sky.addColorStop(0.82, '#e87338');
-      sky.addColorStop(1, '#ffc478');
+      sky.addColorStop(0, '#271a42');
+      sky.addColorStop(0.45, '#993440');
+      sky.addColorStop(0.8, '#e87338');
+      sky.addColorStop(1, '#ffca82');
       fogR = 236;
       fogG = 142;
       fogB = 88;
@@ -1735,117 +1993,132 @@ export class DioramaRenderer {
       mulB = 0.72;
     }
     ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, gw, hor + 4);
+    ctx.fillRect(0, 0, gw, hor + 6);
 
-    // Stars at dusk/night, or sun/moon disc
     if (tod === 'night' || tod === 'dusk') {
       ctx.fillStyle = tod === 'night' ? 'rgba(243,240,230,0.85)' : 'rgba(243,240,230,0.4)';
-      for (let st = 0; st < 42; st++) {
+      for (let st = 0; st < 55; st++) {
         const starAz = hash2(st, 3, 77) * Math.PI * 2;
         let dAz = starAz - yaw;
         while (dAz > Math.PI) dAz -= Math.PI * 2;
         while (dAz < -Math.PI) dAz += Math.PI * 2;
         const sx = gw * 0.5 + dAz * (focal * 0.9);
-        const sy = 8 + hash2(st, 9, 77) * (hor - 24);
-        if (sx >= 0 && sx < gw) ctx.fillRect(Math.round(sx), Math.round(sy), 1, 1);
+        const sy = 10 + hash2(st, 9, 77) * (hor - 32);
+        if (sx >= 0 && sx < gw) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, 0.9 + (st % 2) * 0.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
-    // Celestial disc (Sun or Moon)
+
     {
       const sunAz = tod === 'sunset' ? -0.9 : 0.8;
       let dAz = sunAz - yaw;
       while (dAz > Math.PI) dAz -= Math.PI * 2;
       while (dAz < -Math.PI) dAz += Math.PI * 2;
       const sunX = gw * 0.5 + dAz * focal;
-      const sunY = tod === 'sunset' ? hor - 16 : Math.floor(hor * 0.36);
-      if (sunX > -30 && sunX < gw + 30) {
-        ctx.fillStyle = tod === 'sunset' ? '#ffd23f' : tod === 'night' ? '#e8eefc' : '#fff4c2';
+      const sunY = tod === 'sunset' ? hor - 24 : Math.floor(hor * 0.34);
+      const sunR = tod === 'sunset' ? 26 : 16;
+      if (sunX > -80 && sunX < gw + 80) {
+        const halo = ctx.createRadialGradient(sunX, sunY, sunR * 0.2, sunX, sunY, sunR * 3.2);
+        halo.addColorStop(0, tod === 'sunset' ? 'rgba(255,214,102,0.55)' : 'rgba(255,248,214,0.35)');
+        halo.addColorStop(1, 'rgba(255,214,102,0)');
+        ctx.fillStyle = halo;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, tod === 'sunset' ? 13 : 8, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, sunR * 3.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = tod === 'sunset' ? '#ffd95e' : tod === 'night' ? '#eef3ff' : '#fff8d6';
+        ctx.beginPath();
+        ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // Distant parallax mountain/city horizon ridge
-    ctx.fillStyle =
-      tod === 'day'
-        ? '#5b88ab'
-        : tod === 'sunset'
-          ? '#5e2b3d'
-          : tod === 'dusk'
-            ? '#24223d'
-            : '#11162e';
-    ctx.beginPath();
-    ctx.moveTo(0, hor + 2);
-    for (let x = 0; x <= gw; x += 8) {
-      const worldAz = yaw + (x - gw * 0.5) / focal;
-      const h =
-        Math.sin(worldAz * 3) * 6 +
-        Math.cos(worldAz * 7 + 1.3) * 4 +
-        Math.sin(worldAz * 13) * 2 +
-        10;
-      ctx.lineTo(x, Math.round(hor - Math.max(2, h)));
+    // Layered soft atmospheric mountain silhouettes
+    for (const [layerScale, amp, alphaCol] of [
+      [2.2, 26, tod === 'day' ? 'rgba(82, 128, 168, 0.55)' : 'rgba(42, 34, 68, 0.55)'],
+      [4.5, 16, tod === 'day' ? 'rgba(62, 102, 138, 0.82)' : 'rgba(24, 24, 48, 0.85)'],
+    ] as const) {
+      ctx.fillStyle = alphaCol;
+      ctx.beginPath();
+      ctx.moveTo(0, hor + 4);
+      for (let x = 0; x <= gw; x += 12) {
+        const worldAz = yaw + (x - gw * 0.5) / focal;
+        const h =
+          Math.sin(worldAz * layerScale) * amp * 0.55 +
+          Math.cos(worldAz * (layerScale * 2.1) + 1.3) * amp * 0.3 +
+          amp * 0.65;
+        ctx.lineTo(x, hor - Math.max(2, h));
+      }
+      ctx.lineTo(gw, hor + 4);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.lineTo(gw, hor + 2);
-    ctx.closePath();
-    ctx.fill();
 
-    // 2. Mode-7 Perspective Scanline Ground Plane from this.groundPixels
+    // 2. Smooth Mode-7 Perspective Ground Plane sampling 3x hi-res terrain
+    if (this.groundPixelsDirty) {
+      this.refreshGroundPixels();
+    }
     if (this.fpvFloorImg && this.groundPixels.length > 0) {
+      const bw = this.fpvBufW;
+      const bh = this.fpvBufH;
+      const bHor = Math.floor(bh * 0.4);
+      const bFocal = bw * 0.66;
       const dst = this.fpvFloorImg.data;
       const src32 = this.groundPixels;
-      const gW = this.groundW;
-      const gH = this.groundH;
-      const halfGW = gW * 0.5;
-      const halfGH = gH * 0.5;
-      const seaRgb = hexToRgb(pack.water[0]);
-      const seaRgb2 = hexToRgb(pack.water[1]);
+      const tW = this.texW;
+      const tH = this.texH;
+      const halfGW = this.groundW * 0.5;
+      const halfGH = this.groundH * 0.5;
+      const seaA = hexToRgb(pack.water[1]);
+      const seaB = hexToRgb(pack.water[2]);
 
-      for (let sy = hor; sy < gh; sy++) {
-        const rowDenom = Math.max(0.8, sy - hor + 0.6);
-        const depth = (this.fpvZ * focal) / rowDenom;
-        const fogT = Math.max(0, Math.min(0.92, (depth - 90) / 340));
+      for (let sy = bHor; sy < bh; sy++) {
+        const rowDenom = Math.max(0.7, sy - bHor + 0.6);
+        const depth = (this.fpvZ * bFocal) / rowDenom;
+        const fogT = Math.max(0, Math.min(0.94, (depth - 85) / 330));
         const invFog = 1 - fogT;
 
-        const baseLat = (-gw * 0.5 * depth) / focal;
-        const stepLat = depth / focal;
+        const baseLat = (-bw * 0.5 * depth) / bFocal;
+        const stepLat = depth / bFocal;
         let wx = this.fpvX + dirX * depth + rightX * baseLat;
         let wy = this.fpvY + dirY * depth + rightY * baseLat;
         const stepWX = rightX * stepLat;
         const stepWY = rightY * stepLat;
 
-        let pi = sy * gw * 4;
-        for (let sx = 0; sx < gw; sx++) {
-          const gx = (wx + halfGW) | 0;
-          const gy = (wy + halfGH) | 0;
+        let pi = sy * bw * 4;
+        for (let sx = 0; sx < bw; sx++) {
+          const tx = ((wx + halfGW) * GROUND_RES) | 0;
+          const ty = ((wy + halfGH) * GROUND_RES) | 0;
           let r: number;
           let g: number;
           let b: number;
 
-          if (gx >= 0 && gx < gW && gy >= 0 && gy < gH) {
-            const c32 = src32[gy * gW + gx];
+          if (tx >= 0 && tx < tW && ty >= 0 && ty < tH) {
+            const c32 = src32[ty * tW + tx];
             r = c32 & 255;
             g = (c32 >> 8) & 255;
             b = (c32 >> 16) & 255;
           } else {
-            const wave = (((wx >> 3) + (wy >> 3)) & 1) === 0 ? seaRgb : seaRgb2;
-            r = wave[0];
-            g = wave[1];
-            b = wave[2];
+            const swell = Math.sin(wx * 0.18 + wy * 0.14) * 0.5 + 0.5;
+            r = Math.round(seaA[0] + (seaB[0] - seaA[0]) * swell);
+            g = Math.round(seaA[1] + (seaB[1] - seaA[1]) * swell);
+            b = Math.round(seaA[2] + (seaB[2] - seaA[2]) * swell);
           }
 
           let lr = mulR;
           let lg = mulG;
           let lb = mulB;
           if (tod === 'night' || tod === 'dusk') {
-            // Boost warm streetlight illumination along the board track perimeter
             const onTrack =
               Math.abs(wx) <= this.halfW + 4 &&
               Math.abs(wy) <= this.halfH + 4 &&
               (Math.abs(wx) >= this.halfW - 2 * U - 4 || Math.abs(wy) >= this.halfH - 2 * U - 4);
             if (onTrack) {
-              lr = Math.min(1.05, lr + 0.42);
-              lg = Math.min(0.98, lg + 0.34);
+              lr = Math.min(1.05, lr + 0.44);
+              lg = Math.min(0.98, lg + 0.35);
               lb = Math.min(0.92, lb + 0.18);
             }
           }
@@ -1860,7 +2133,8 @@ export class DioramaRenderer {
           pi += 4;
         }
       }
-      ctx.putImageData(this.fpvFloorImg, sxOff, syOff, 0, hor, gw, gh - hor);
+      this.fpvCtx.putImageData(this.fpvFloorImg, 0, 0);
+      ctx.drawImage(this.fpvCanvas, 0, bHor, bw, bh - bHor, sxOff, hor + syOff, gw, gh - hor);
     }
 
     ctx.save();
@@ -1871,10 +2145,9 @@ export class DioramaRenderer {
       ctx.translate(-gw * 0.5, -hor);
     }
 
-    // 3. 3D Floor Overlays: Owner bands, Roadbook highlights, Selected/Hovered tile outlines
     this.drawFpvFloorOverlays(ctx, s, rb);
 
-    // 4. Collect & Depth-Sort 3D Perspective Voxel Objects (far -> near)
+    // 3. HiDPI 3D Perspective Miniatures
     type FpvItem = {
       depth: number;
       sx: number;
@@ -1893,7 +2166,7 @@ export class DioramaRenderer {
       const proj = this.projectFpv(p.wx, p.wy, 0);
       if (!proj) continue;
       const [sx, sy, depth, pScale] = proj;
-      if (depth > 430 || sx < -130 || sx > gw + 130) continue;
+      if (depth > 430 || sx < -220 || sx > gw + 220) continue;
       const model = p.isSpectator ? this.catalog.spectator[cheering ? 1 : 0] : p.model;
       fpvItems.push({
         depth,
@@ -1913,7 +2186,7 @@ export class DioramaRenderer {
       const proj = this.projectFpv(r.bx, r.by, 0);
       if (!proj) continue;
       const [sx, sy, depth, pScale] = proj;
-      if (depth > 430 || sx < -130 || sx > gw + 130) continue;
+      if (depth > 430 || sx < -220 || sx > gw + 220) continue;
       const localAngle = -(yaw + Math.PI / 2) + r.edge * (Math.PI / 2);
 
       if (t.kind === 'lot') {
@@ -1954,7 +2227,7 @@ export class DioramaRenderer {
       const proj = this.projectFpv(wx, wy, zLift);
       if (!proj) continue;
       const [sx, sy, depth, pScale] = proj;
-      if (depth > 420 || sx < -120 || sx > gw + 120) continue;
+      if (depth > 420 || sx < -200 || sx > gw + 200) continue;
       const edge = this.rects[pl.pos]?.edge ?? 0;
       const worldHeading = [Math.PI, -Math.PI / 2, 0, Math.PI / 2][edge];
       fpvItems.push({
@@ -1971,35 +2244,24 @@ export class DioramaRenderer {
     fpvItems.sort((a, b) => b.depth - a.depth);
 
     for (const it of fpvItems) {
-      const sc = Math.min(4.2, it.pScale * 0.96);
-      const sqLocal = Math.max(0.38, Math.min(0.68, (this.fpvZ * 1.6) / it.depth));
-      const step = it.depth > 210 ? 2 : 1;
+      const sc = Math.min(8.5, it.pScale * 0.96);
+      const sqLocal = Math.max(0.4, Math.min(0.68, (this.fpvZ * 1.6) / it.depth));
+      const step = it.depth > 180 ? 1.5 : it.depth > 95 ? 1 : 0.5;
 
-      // Ground contact shadow
-      ctx.save();
-      ctx.fillStyle = `rgba(10, 11, 18, ${shadowAlpha.toFixed(2)})`;
-      const radX = Math.max(2, it.model.sx * sc * 0.48);
-      const radY = Math.max(1.2, radX * sqLocal);
-      ctx.beginPath();
-      ctx.ellipse(it.sx + sc * 1.4, it.sy + sc * 0.6, radX, radY, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      // Slight atmospheric fade on very distant structures
       const distAlpha = it.depth > 250 ? Math.max(0.35, 1 - (it.depth - 250) / 220) : 1;
       ctx.save();
       if (distAlpha < 1) ctx.globalAlpha = distAlpha;
-      drawStackLive(ctx, it.model, Math.round(it.sx), Math.round(it.sy), it.localAngle, {
+      drawStackLive(ctx, it.model, it.sx, it.sy, it.localAngle, {
         scale: sc,
         sq: sqLocal,
         spread: it.spread ?? 0.96,
         maxSlices: it.maxSlices,
-        shadowAlpha: 0,
+        shadowAlpha,
         sliceStep: step,
       });
       if ((tod === 'dusk' || tod === 'night') && it.model.hasGlow) {
         ctx.globalAlpha = tod === 'dusk' ? 0.75 * distAlpha : distAlpha;
-        drawStackLive(ctx, it.model, Math.round(it.sx), Math.round(it.sy), it.localAngle, {
+        drawStackLive(ctx, it.model, it.sx, it.sy, it.localAngle, {
           scale: sc,
           sq: sqLocal,
           spread: it.spread ?? 0.96,
@@ -2012,24 +2274,19 @@ export class DioramaRenderer {
       ctx.restore();
     }
 
-    // 5. True 3D Perspective Dice on Center Island
     this.drawDiceFpv(ctx);
-
-    // 6. 3D Particles & Flying Coins
     this.drawParticlesAndCoins(ctx);
-
-    // 7. Floating 3D Street Signposts for upcoming tiles ahead
     this.drawFpvSignposts(ctx, s);
 
-    // 8. First-Person Vehicle Hood / Handlebar Nose at bottom center when looking ahead
     if (!showOwnBody && s.players[povIdx] && !s.players[povIdx].out) {
       const pov = s.players[povIdx];
-      const bob = this.hop && this.hop.who === pov.id ? this.hop.zLift * 0.45 : 0;
+      const bob = this.hop && this.hop.who === pov.id ? this.hop.zLift * 0.9 : 0;
       const hoodModel = this.catalog.tokens[pov.pat % this.catalog.tokens.length];
-      const steerOffset = -this.fpvLookOffset * 28;
-      drawStackLive(ctx, hoodModel, Math.round(gw * 0.5 + steerOffset), Math.round(gh + 12 - bob), Math.PI, {
-        scale: 2.35,
-        sq: 0.48,
+      const hoodScale = Math.max(3.2, Math.min(5.4, gw * 0.0042));
+      const steerOffset = -this.fpvLookOffset * 48;
+      drawStackLive(ctx, hoodModel, gw * 0.5 + steerOffset, gh + hoodScale * 5 - bob, Math.PI, {
+        scale: hoodScale,
+        sq: 0.5,
         spread: 0.95,
         shadowAlpha: 0,
       });
@@ -2043,7 +2300,7 @@ export class DioramaRenderer {
     corners: Array<[number, number]>,
     fill: string | null,
     stroke: string | null,
-    lineW = 1.5,
+    lineW = 2,
   ): void {
     const pts: Array<[number, number]> = [];
     for (const [wx, wy] of corners) {
@@ -2108,8 +2365,8 @@ export class DioramaRenderer {
           [sx, sy + sh],
         ],
         col,
-        '#11131a',
-        1,
+        'rgba(17, 19, 26, 0.7)',
+        1.2,
       );
       ctx.restore();
     }
@@ -2131,7 +2388,7 @@ export class DioramaRenderer {
             [x0 + w, y0 + h],
             [x0, y0 + h],
           ],
-          item.status === 'danger' ? 'rgba(255, 90, 90, 0.36)' : 'rgba(70, 217, 138, 0.22)',
+          item.status === 'danger' ? 'rgba(255, 90, 90, 0.34)' : 'rgba(70, 217, 138, 0.22)',
           null,
         );
       }
@@ -2152,7 +2409,7 @@ export class DioramaRenderer {
         ],
         'rgba(255, 210, 63, 0.16)',
         idx === this.selectedTile ? '#ffd23f' : '#ff5a1f',
-        2,
+        2.5,
       );
     }
   }
@@ -2170,8 +2427,8 @@ export class DioramaRenderer {
     ];
     const [ox, oy] = launchVectors[dt.fromEdge & 3];
     const landSpots: Array<[number, number]> = [
-      [-15, 9],
-      [15, -5],
+      [-9, 7],
+      [9, 1],
     ];
 
     for (let idx = 0; idx < 2; idx++) {
@@ -2200,17 +2457,16 @@ export class DioramaRenderer {
       const ry = tRy + (1 - spinEase) * Math.PI * 2 * -dir;
       const rz = tRz + (1 - spinEase) * Math.PI * 3 * dir;
 
-      const rCube = 5.4;
+      const rCube = 5.2;
       const stretchXY = 1 + squash * 0.5;
       const scaleZ = 1 - squash;
       const zCenter = zLift + rCube * scaleZ;
 
-      // Ground shadow
       const shProj = this.projectFpv(wx, wy, 0.1);
       if (shProj) {
-        const shR = Math.max(2, rCube * shProj[3] * Math.max(0.4, 1 - zLift / 75));
+        const shR = Math.max(3, rCube * shProj[3] * Math.max(0.4, 1 - zLift / 75));
         ctx.save();
-        ctx.fillStyle = 'rgba(10, 11, 18, 0.34)';
+        ctx.fillStyle = 'rgba(10, 11, 18, 0.36)';
         ctx.beginPath();
         ctx.ellipse(shProj[0], shProj[1], shR, shR * 0.45, 0, 0, Math.PI * 2);
         ctx.fill();
@@ -2219,13 +2475,16 @@ export class DioramaRenderer {
 
       const projVerts: Array<[number, number, number] | null> = CUBE_VERTS.map(([vx, vy, vz]) => {
         const [x3, y3, z3] = rot3D(vx, vy, vz, rx, ry, rz);
-        const p = this.projectFpv(wx + x3 * rCube * stretchXY, wy + y3 * rCube * stretchXY, zCenter + z3 * rCube * scaleZ);
+        const p = this.projectFpv(
+          wx + x3 * rCube * stretchXY,
+          wy + y3 * rCube * stretchXY,
+          zCenter + z3 * rCube * scaleZ,
+        );
         return p ? [p[0], p[1], p[2]] : null;
       });
       if (projVerts.some((v) => v === null)) continue;
       const pv = projVerts as Array<[number, number, number]>;
 
-      // Camera-to-die view vector for accurate 3D backface culling
       const vxCam = this.fpvX - wx;
       const vyCam = this.fpvY - wy;
       const vzCam = this.fpvZ - zCenter;
@@ -2238,7 +2497,8 @@ export class DioramaRenderer {
         if (dot <= 0.04) continue;
         const lightDot = nx * -0.45 + ny * -0.35 + nz * 0.82;
         const shade = Math.max(0.68, Math.min(1.04, 0.84 + lightDot * 0.2));
-        const dAvg = (pv[face.verts[0]][2] + pv[face.verts[1]][2] + pv[face.verts[2]][2] + pv[face.verts[3]][2]) * 0.25;
+        const dAvg =
+          (pv[face.verts[0]][2] + pv[face.verts[1]][2] + pv[face.verts[2]][2] + pv[face.verts[3]][2]) * 0.25;
         visible.push({ face, depth: dAvg, shade });
       }
       visible.sort((a, b) => b.depth - a.depth);
@@ -2248,24 +2508,33 @@ export class DioramaRenderer {
         const p1 = pv[face.verts[1]];
         const p2 = pv[face.verts[2]];
         const p3 = pv[face.verts[3]];
+        const fGrad = ctx.createLinearGradient(p0[0], p0[1], p2[0], p2[1]);
+        fGrad.addColorStop(
+          0,
+          `rgb(${Math.min(255, Math.round(252 * shade))},${Math.min(255, Math.round(248 * shade))},${Math.min(255, Math.round(236 * shade))})`,
+        );
+        fGrad.addColorStop(
+          1,
+          `rgb(${Math.min(255, Math.round(230 * shade))},${Math.min(255, Math.round(223 * shade))},${Math.min(255, Math.round(206 * shade))})`,
+        );
         ctx.beginPath();
         ctx.moveTo(p0[0], p0[1]);
         ctx.lineTo(p1[0], p1[1]);
         ctx.lineTo(p2[0], p2[1]);
         ctx.lineTo(p3[0], p3[1]);
         ctx.closePath();
-        ctx.fillStyle = `rgb(${Math.min(255, Math.round(244 * shade))},${Math.min(255, Math.round(240 * shade))},${Math.min(255, Math.round(226 * shade))})`;
+        ctx.fillStyle = fGrad;
         ctx.fill();
-        ctx.lineWidth = Math.max(1, Math.min(2.2, pScale * 0.45));
-        ctx.strokeStyle = 'rgb(22, 20, 34)';
+        ctx.lineWidth = Math.max(1.1, Math.min(2.6, pScale * 0.32));
+        ctx.strokeStyle = 'rgba(26, 24, 36, 0.72)';
         ctx.stroke();
 
         const [ux, uy, uz] = rot3D(face.u[0], face.u[1], face.u[2], rx, ry, rz);
         const [vx, vy, vz] = rot3D(face.v[0], face.v[1], face.v[2], rx, ry, rz);
         const [nx, ny, nz] = rot3D(face.n[0], face.n[1], face.n[2], rx, ry, rz);
         const isRed = face.val === 1 || face.val === 4;
-        const pipRad = Math.max(0.9, (face.val === 1 ? 1.55 : 0.95) * pScale);
-        ctx.fillStyle = isRed ? '#d92b1e' : '#161822';
+        const pipRad = Math.max(1.2, (face.val === 1 ? 1.5 : 0.92) * pScale);
+        ctx.fillStyle = isRed ? '#cc2418' : '#181a24';
         for (const [pu, pvCoord] of PIP_UV[face.val]) {
           const pxW = wx + (nx + ux * pu + vx * pvCoord) * rCube * stretchXY;
           const pyW = wy + (ny + uy * pu + vy * pvCoord) * rCube * stretchXY;
@@ -2290,9 +2559,9 @@ export class DioramaRenderer {
       if (!baseP) continue;
       const [sx, sy, depth] = baseP;
       const priority = i === this.selectedTile || i === this.hoveredTile;
-      if ((!priority && (depth < 14 || depth > 135)) || sx < 34 || sx > this.gw - 34) continue;
+      if ((!priority && (depth < 14 || depth > 135)) || sx < 64 || sx > this.gw - 64) continue;
       const lvl = s.houses[i] || 0;
-      const postWorldZ = lvl > 0 ? 12 + lvl * 3.5 : 11;
+      const postWorldZ = lvl > 0 ? 13 + lvl * 3.6 : 11.5;
       const topP = this.projectFpv(r.cx, r.cy, postWorldZ);
       if (!topP) continue;
       candidates.push({ idx: i, sx, sy, topY: topP[1], depth: priority ? depth * 0.25 : depth });
@@ -2302,57 +2571,69 @@ export class DioramaRenderer {
     const top5 = candidates.slice(0, 5);
 
     ctx.save();
-    ctx.font = '700 8px "Barlow Semi Condensed", sans-serif';
+    ctx.font = '700 13px "Barlow Semi Condensed", sans-serif';
     ctx.textBaseline = 'middle';
 
-    // Pre-layout sign boxes closest-first so farther signs step cleanly above closer ones without overlapping
     const laidOut: Array<{ c: (typeof top5)[number]; label: string; bx: number; by: number; tw: number; th: number }> = [];
     for (const c of top5) {
       const t = s.board[c.idx];
       const ownerId = s.owner[c.idx];
       const owner = ownerId ? s.players.find((p) => p.id === ownerId) : null;
       const priceTag = 'price' in t ? (owner ? `${owner.initial}` : `${t.price}đ`) : '';
-      const shortName = t.name.length > 16 ? t.name.slice(0, 15) + '…' : t.name;
+      const shortName = t.name.length > 18 ? t.name.slice(0, 17) + '…' : t.name;
       const label = `#${c.idx} ${shortName}${priceTag ? ' · ' + priceTag : ''}`;
 
-      const tw = Math.ceil(ctx.measureText(label).width) + 8;
-      const th = 13;
-      const bx = Math.round(Math.max(4, Math.min(this.gw - tw - 4, c.sx - tw / 2)));
-      let by = Math.round(Math.max(36, c.topY - th));
+      const tw = Math.ceil(ctx.measureText(label).width) + 16;
+      const th = 24;
+      const bx = Math.round(Math.max(8, Math.min(this.gw - tw - 8, c.sx - tw / 2)));
+      let by = Math.round(Math.max(66, c.topY - th));
 
       for (const prev of laidOut) {
-        if (bx < prev.bx + prev.tw + 2 && bx + tw + 2 > prev.bx && Math.abs(by - prev.by) < th + 2) {
-          by = Math.max(24, prev.by - th - 2);
+        if (bx < prev.bx + prev.tw + 4 && bx + tw + 4 > prev.bx && Math.abs(by - prev.by) < th + 4) {
+          by = Math.max(58, prev.by - th - 4);
         }
       }
       laidOut.push({ c, label, bx, by, tw, th });
     }
 
-    laidOut.reverse(); // Draw farthest -> closest
+    laidOut.reverse();
     for (const { c, label, bx, by, tw, th } of laidOut) {
       const t = s.board[c.idx];
       const ownerId = s.owner[c.idx];
       const owner = ownerId ? s.players.find((p) => p.id === ownerId) : null;
 
-      ctx.strokeStyle = 'rgba(243, 240, 230, 0.65)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(243, 240, 230, 0.72)';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(Math.round(c.sx), Math.round(c.sy));
-      ctx.lineTo(Math.round(c.sx), by + th);
+      ctx.moveTo(c.sx, c.sy);
+      ctx.lineTo(c.sx, by + th);
       ctx.stroke();
 
-      ctx.fillStyle = c.idx === this.selectedTile ? '#ffd23f' : '#f3f0e6';
-      ctx.fillRect(bx, by, tw, th);
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 2;
+      ctx.fillStyle = c.idx === this.selectedTile ? '#ffd23f' : '#f7f4eb';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, th, 4);
+      ctx.fill();
+      ctx.restore();
+
       ctx.strokeStyle = '#181a24';
-      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, th - 1);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, th, 4);
+      ctx.stroke();
 
       const stripeCol =
         owner ? owner.color : 'group' in t ? (GROUP_META[t.group]?.color ?? '#ff5a1f') : '#ff5a1f';
       ctx.fillStyle = stripeCol;
-      ctx.fillRect(bx + 1, by + 1, tw - 2, 2);
+      ctx.beginPath();
+      ctx.roundRect(bx + 1.5, by + 1.5, tw - 3, 3.5, [2.5, 2.5, 0, 0]);
+      ctx.fill();
 
       ctx.fillStyle = '#11131a';
-      ctx.fillText(label, bx + 4, by + th * 0.58);
+      ctx.fillText(label, bx + 8, by + th * 0.58);
 
       this.fpvSignHits.push({ x: bx, y: by, w: tw, h: th, tile: c.idx });
     }
